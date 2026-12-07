@@ -38,6 +38,7 @@ from state import State
 from workers import (
     FileResult, TorrentResult, TorrentPool,
     device_of,
+    resolve_disk_readers,
 )
 
 
@@ -48,10 +49,12 @@ MIN_BATCH_TORRENTS = 5
 MIN_BATCH_FILES = 100
 REFRESH_TTL_SECONDS = 2.0
 RECHECK_PAUSE_DELAY = 1.0
-# Сколько секунд после отправки immediate recheck не обрабатывать
-# результат (qB ещё не успел начать проверку, в его БД висит
-# pre-recheck progress и state=paused*, что даёт false positive).
-RECHECK_GRACE_SECONDS = 5.0
+# Вердикт по перепроверке выносится только после того, как qBittorrent
+# был замечен в состоянии checking*/queuedForChecking, либо (для маленьких
+# раздач, которые успевают проверяться между опросами) через
+# RECHECK_GRACE_SECONDS после отправки recheck. До начала проверки qB
+# показывает прежние progress и state (обычно 1.0).
+RECHECK_GRACE_SECONDS = 30.0
 
 RUTRACKER_PATTERN = re.compile(r'rutracker|t-ru', re.IGNORECASE)
 _HTTP_CODE_RE = re.compile(r'HTTP (\d+)')
@@ -141,13 +144,54 @@ class Hasher:
         self._recheck_prefs_value: dict[int, int] = {}
         self._recheck_prefs_failed: set[int] = set()
         self._recheck_lock = threading.Lock()
-        # Защита от stale-paused false positive: пока qB не начал
-        # реальную проверку, progress в его БД = pre-recheck (обычно 1.0).
-        self._recheck_pending_at: dict[str, float] = {}
+        # Учёт перепроверок. Статус 'recheck' в БД означает только
+        # «нужна перепроверка»; вердикт OK/FAIL выносится лишь по раздачам,
+        # чей recheck действительно отправлен в qBittorrent (_recheck_sent_at),
+        # и только когда qB его выполнил (_recheck_ready). Раздачи, которые
+        # сейчас ведёт _phase_recheck, фоновый поток не трогает.
+        self._recheck_sent_at: dict[str, float] = {}
+        self._recheck_seen_checking: set[str] = set()
+        self._recheck_in_phase: set[str] = set()
+        self._recheck_track_lock = threading.Lock()
+        # Потоков чтения по устройствам из [disks].
+        self._disk_readers: dict[str, int] = resolve_disk_readers(config)
         # Буфер FileResult на торрент: sha256 вставляются в results только
         # после успешного piece-check (pieces_ok=True / n_pieces=0).
         # Иначе — коррумпированные хэши могли бы улететь на API до purge.
         self._file_buffer: dict[str, list[FileResult]] = {}
+
+    # --- учёт отправленных перепроверок ---------------------------------
+
+    def _note_recheck_sent(self, h: str) -> None:
+        with self._recheck_track_lock:
+            self._recheck_sent_at[h] = time.monotonic()
+            self._recheck_seen_checking.discard(h)
+
+    def _forget_recheck(self, h: str) -> None:
+        with self._recheck_track_lock:
+            self._recheck_sent_at.pop(h, None)
+            self._recheck_seen_checking.discard(h)
+            self._recheck_in_phase.discard(h)
+
+    def _recheck_was_sent(self, h: str) -> bool:
+        with self._recheck_track_lock:
+            return h in self._recheck_sent_at
+
+    def _recheck_ready(self, h: str, state: str) -> bool:
+        """True — qBittorrent выполнил отправленный recheck, можно
+        выносить вердикт. Заодно отмечает, что проверка была замечена."""
+        with self._recheck_track_lock:
+            sent = self._recheck_sent_at.get(h)
+            if sent is None:
+                return False
+            if state.startswith('checking') or state == 'queuedForChecking':
+                self._recheck_seen_checking.add(h)
+                return False
+            if state in ('allocating', 'moving'):
+                return False
+            if h in self._recheck_seen_checking:
+                return True
+            return time.monotonic() - sent >= RECHECK_GRACE_SECONDS
 
     def check_stop(self) -> None:
         if self.stop.is_set():
@@ -423,9 +467,9 @@ class Hasher:
                 client.pause([h])
                 self.stop.wait(1.0)
             client.recheck([h])
-            # Запоминаем момент отправки: пока qB не начал реальную проверку,
-            # в его БД висит pre-recheck progress/state=paused* — не обрабатываем.
-            self._recheck_pending_at[h] = time.monotonic()
+            # Запоминаем отправку: вердикт — только после того,
+            # как qB реально выполнил проверку (см. _recheck_ready).
+            self._note_recheck_sent(h)
             log.info('Immediate recheck: «%s» (клиент=%s, %s) — отправлен',
                      t.name, client.config.comment, h)
         except RequestError as exc:
@@ -502,6 +546,7 @@ class Hasher:
 
         broken = self.state.reset_broken_to_parsed(0)
         self.live.set_loading('Перепроверка broken', 4, 4)
+        repaired = self.state.repair_unverified_recheck_ok()
 
         log.info('Старт: %d хэшей в локальной базе (%d отправлено ранее).',
                  hashed, uploaded)
@@ -513,6 +558,10 @@ class Hasher:
                      qrows, planned)
         if broken:
             log.info('Broken → parsed для перепроверки: %d торрентов.', len(broken))
+        if repaired:
+            log.info('Ремонт базы: %d раздач, засчитанных по recheck, '
+                     'будут один раз проверены по кускам заново.',
+                     repaired)
 
         self.live.clear_loading()
         self._refresh_overall(force=True)
@@ -1425,10 +1474,13 @@ class Hasher:
         self.live.clear_clients()
         self.live.set_header('Хэширование')
         self.live.set_hash_total(total_files, total_bytes)
+        readers_desc = ', '.join(
+            f'{d}={self._disk_readers.get(d, self.config.readers_per_disk)}'
+            for d in sorted(all_stats))
         log.info('Хэширование: %d файлов (%s) на %d диске(ах), '
-                 '%d поток(ов) на диск, по %d дисков одновременно.',
+                 'потоков чтения: %s, по %d дисков одновременно.',
                  total_files, format_bytes(total_bytes), total_devices,
-                 self.config.readers_per_disk, concurrent)
+                 readers_desc, concurrent)
 
         results_buffer = max(1000, self.config.disk_queue_buffer * 10)
         pool = TorrentPool(self, self.live, self.stop,
@@ -1445,7 +1497,8 @@ class Hasher:
             prog.bytes_done = 0
             prog.speed_mb_s = 0.0
             pool.start_device(device, prog,
-                              readers=self.config.readers_per_disk,
+                              readers=self._disk_readers.get(
+                                  device, self.config.readers_per_disk),
                               batch_size=self.config.disk_feed_batch,
                               buffer_size=self.config.disk_queue_buffer)
 
@@ -1567,7 +1620,14 @@ class Hasher:
 
     def _poll_rechecks(self) -> int:
         with self._recheck_lock:
-            todo = self.state.torrents_by_status('recheck')
+            # Только раздачи, чей recheck реально отправлен и не
+            # ведётся сейчас _phase_recheck. Остальные со статусом 'recheck'
+            # ждут _phase_recheck в конце прохода.
+            with self._recheck_track_lock:
+                sent = set(self._recheck_sent_at)
+                in_phase = set(self._recheck_in_phase)
+            todo = [h for h in self.state.torrents_by_status('recheck')
+                    if h in sent and h not in in_phase]
             if not todo:
                 return 0
 
@@ -1577,8 +1637,6 @@ class Hasher:
                 t = self._working_copy(h)
                 if t is not None:
                     by_client.setdefault(t.client_id, []).append(h)
-
-            now = time.monotonic()
 
             for cid, hashes in by_client.items():
                 client = self.clients.get(cid)
@@ -1591,20 +1649,12 @@ class Hasher:
                     continue
                 by_hash = {(r.get('infohash_v1') or '').upper(): r for r in rows}
                 for h in hashes:
-                    # Grace period: qB ещё не начал реальную проверку,
-                    # в его БД висит pre-recheck progress. Не обрабатываем
-                    # — иначе false positive (verified при битом торренте).
-                    if h in self._recheck_pending_at:
-                        if now - self._recheck_pending_at[h] < RECHECK_GRACE_SECONDS:
-                            continue
-                        del self._recheck_pending_at[h]
-
                     row = by_hash.get(h)
                     if not row:
                         continue
                     state = row.get('state', '')
-                    if (state.startswith('checking')
-                            or state in ('queuedForChecking', 'allocating', 'moving')):
+                    # Вердикт только по выполненной перепроверке.
+                    if not self._recheck_ready(h, state):
                         continue
 
                     progress = float(row.get('progress', 0.0))
@@ -1625,6 +1675,7 @@ class Hasher:
                                  name, client.config.comment, h)
                         self.broken_log.info(
                             'torrent=%s action=recheck_ok name=%r', h, name)
+                        self._forget_recheck(h)
                     else:
                         self.state.mark_piece_checked(h, False)  # broken
                         deleted = self.state.purge_unaccepted_results(h)
@@ -1642,6 +1693,7 @@ class Hasher:
                         self.broken_log.info(
                             'torrent=%s action=recheck_fail progress=%.4f',
                             h, progress)
+                        self._forget_recheck(h)
             return ok_count
 
     def _maybe_bump_checking_limit(self,
@@ -1712,6 +1764,13 @@ class Hasher:
             # реальную проверку (stale-paused false positive). Grace period
             # в _poll_rechecks защищает от этого; если recheck ещё идёт —
             # вернёт 0, periodic thread подхватит через tags_reconcile_minutes.
+            # После перезапуска учёт отправок пуст: раздачи со
+            # статусом 'recheck' без отправленного recheck иначе ждали бы
+            # вечно. Отправляем им recheck сейчас.
+            for h in self.state.torrents_by_status('recheck'):
+                self.check_stop()
+                if not self._recheck_was_sent(h):
+                    self._start_immediate_recheck(h)
             return self._poll_rechecks()
 
         todo = self.state.torrents_by_status('recheck')
@@ -1797,11 +1856,15 @@ class Hasher:
                         if self.stop.wait(RECHECK_PAUSE_DELAY):
                             q.appendleft(h)
                             return
+                with self._recheck_track_lock:
+                    self._recheck_in_phase.add(h)
                 try:
                     client.recheck([h])
                 except RequestError as exc:
                     log.debug('Recheck [%s] «%s»: %s',
                               client.config.comment, t.name, exc)
+                    with self._recheck_track_lock:
+                        self._recheck_in_phase.discard(h)
                     q.appendleft(h)
                     if was_running:
                         try:
@@ -1809,6 +1872,7 @@ class Hasher:
                         except RequestError:
                             pass
                     return
+                self._note_recheck_sent(h)
                 active[h] = {
                     'device': dev,
                     'client_id': t.client_id,
@@ -1859,6 +1923,9 @@ class Hasher:
                             to_finish.append((h, None))
                             continue
                         state = row.get('state', '')
+                        # Отмечаем, что qB взял раздачу в проверку;
+                        # пока проверка не выполнена — ждём.
+                        ready = self._recheck_ready(h, state)
                         if (state.startswith('checking')
                                 or state in ('queuedForChecking',
                                              'allocating', 'moving')):
@@ -1874,10 +1941,15 @@ class Hasher:
                                     row.get('name'), meta['device'], cur * 100)
                                 meta['last_change'] = time.monotonic()
                             continue
+                        if not ready:
+                            # qB ещё не начал проверку: в его БД pre-recheck
+                            # progress — вердикт выносить рано.
+                            continue
                         to_finish.append((h, row))
 
                 for h, row in to_finish:
                     meta = active.pop(h, None)
+                    self._forget_recheck(h)
                     if meta is None:
                         continue
                     dev = meta['device']
@@ -1950,6 +2022,10 @@ class Hasher:
                         queued=_queued_count(), ok=ok_count, fail=fail_count)
                     self._refresh_overall()
         finally:
+            # Раздачи, которые фаза не довела до вердикта (остановка),
+            # больше не «принадлежат» ей: фоновый поток доведёт их сам.
+            with self._recheck_track_lock:
+                self._recheck_in_phase.difference_update(active.keys())
             self.live.set_recheck(
                 active=len(active), total=total_devices,
                 queued=_queued_count(), ok=ok_count, fail=fail_count)

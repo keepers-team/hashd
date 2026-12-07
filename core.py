@@ -374,7 +374,7 @@ class Http:
         self.base_url, self.timeout = base_url, timeout
         self.retries = retries
         self.retry_backoff = retry_backoff
-        self.headers = {'User-Agent': 'hashd/1.7'}
+        self.headers = {'User-Agent': 'hashd/1.7.1'}
         if username or password:
             token = base64.b64encode(f'{username}:{password}'.encode()).decode('ascii')
             self.headers['Authorization'] = 'Basic ' + token

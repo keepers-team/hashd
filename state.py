@@ -436,6 +436,33 @@ class State:
                     "processed_at=? WHERE info_hash=?",
                     (time.time(), info_hash))
 
+    # Разовый ремонт состояния, записанного до версии 1.7.1: поток меток
+    # мог засчитать recheck, который ещё не был отправлен, и раздача
+    # получала piece_checked_at=-1 («проверено qBittorrent») без проверки.
+    # Ложный OK по базе не отличить от настоящего, поэтому все раздачи
+    # с -1 один раз проверяются по кускам заново, как при первом запуске.
+    # Неполные раздачи при планировании снова получают -1 (частичный
+    # режим). Совпавшие хэши остаются отправленными.
+    REPAIR_RECHECK_KEY = 'repair_recheck_ok'
+
+    def repair_unverified_recheck_ok(self) -> int | None:
+        """None — ремонт уже выполнялся; иначе число раздач, отправленных
+        на повторную проверку."""
+        with self._lock:
+            with self.db:
+                if self.db.execute('SELECT 1 FROM settings WHERE key=?',
+                                   (self.REPAIR_RECHECK_KEY,)).fetchone():
+                    return None
+                n = self.db.execute(
+                    "UPDATE torrents SET status='parsed', piece_checked_at=0, "
+                    "processed_at=0 WHERE piece_checked_at=-1 "
+                    "AND redownload_at=0 "
+                    "AND status IN ('parsed','planned','waiting','done')"
+                ).rowcount
+                self.db.execute('INSERT INTO settings VALUES (?,?)',
+                                (self.REPAIR_RECHECK_KEY, str(int(time.time()))))
+                return n
+
     def set_redownload_at(self, info_hash: str, ts: float) -> None:
         with self._lock:
             with self.db:

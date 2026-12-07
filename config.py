@@ -66,7 +66,9 @@ _UPGRADEABLE: dict[str, list[tuple[str, str, list[str]]]] = {
     ],
     'hash': [
         ('mib_per_second_per_disk', '0', [
-            '; Лимит скорости чтения на каждый диск, МБ/с. 0 — без лимита.',
+            '; Лимит скорости чтения на каждый поток чтения, МБ/с.',
+            '; Диск с N потоками (readers_per_disk, [disks]) читает до N×.',
+            '; 0 — без лимита.',
         ]),
         ('hash_buffer_mib', '8', [
             '; Размер буфера чтения, МБ. 8 — оптимум для HDD и NVMe.',
@@ -328,6 +330,47 @@ def upgrade_settings_ini(path: Path) -> tuple[int, int]:
     return added, removed_count
 
 
+# Тип диска в [disks] → потоков чтения на этом диске.
+DISK_KIND_READERS = {'single': 1, 'raid': 3}
+
+
+def parse_disk_kind(value: str) -> int:
+    """single / raid / целое >= 1 → число потоков чтения."""
+    raw = value.strip().lower()
+    if raw in DISK_KIND_READERS:
+        return DISK_KIND_READERS[raw]
+    try:
+        n = int(raw)
+    except ValueError:
+        raise ValueError(f'[disks] {value!r}: ожидалось single, raid '
+                         f'или число потоков.') from None
+    if n < 1:
+        raise ValueError(f'[disks] {value!r}: число потоков должно быть >= 1.')
+    return n
+
+
+def read_disks_section(path: Path) -> dict[str, int]:
+    """Секция [disks]: «D = raid» (Windows) или «/mnt/raid1 = raid».
+
+    Читается отдельным парсером: ключ может быть путём (регистр важен,
+    допустимы «:» и «/»), поэтому разделитель — только «=».
+    """
+    parser = configparser.ConfigParser(interpolation=None, strict=False,
+                                       delimiters=('=',))
+    parser.optionxform = str  # type: ignore[assignment]
+    with path.open(encoding='utf-8-sig') as source:
+        parser.read_file(source)
+    if not parser.has_section('disks'):
+        return {}
+    result: dict[str, int] = {}
+    for key, value in parser.items('disks'):
+        location = key.strip()
+        if not location:
+            continue
+        result[location] = parse_disk_kind(ini_value(value))
+    return result
+
+
 def ini_value(value: str) -> str:
     value = value.strip()
     if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
@@ -430,6 +473,8 @@ class Config:
     mib_per_second_per_disk: float = DEFAULTS['mib_per_second_per_disk']
     hash_buffer_mib: float = DEFAULTS['hash_buffer_mib']
     readers_per_disk: int = DEFAULTS['readers_per_disk']
+    # [disks]: место (буква диска / папка) → потоков чтения.
+    disk_readers: dict[str, int] = field(default_factory=dict)
     disk_feed_batch: int = DEFAULTS['disk_feed_batch']
     disk_queue_buffer: int = DEFAULTS['disk_queue_buffer']
     concurrent_disks: int = DEFAULTS['concurrent_disks']
@@ -689,6 +734,8 @@ class Config:
                 raise ValueError(f'[{section}] дублирует root для клиента {cid}.')
             roots[cid] = local
 
+        disk_readers = read_disks_section(path)
+
         state_dir_raw = get('runtime', 'state_dir')
         state_dir = Path(state_dir_raw).expanduser() if state_dir_raw else None
         backup_dir_raw = get('backup', 'dir')
@@ -705,6 +752,7 @@ class Config:
                                       DEFAULTS['hash_buffer_mib']),
             readers_per_disk=get_int('hash', 'readers_per_disk',
                                      DEFAULTS['readers_per_disk']),
+            disk_readers=disk_readers,
             disk_feed_batch=get_int('hash', 'disk_feed_batch',
                                     DEFAULTS['disk_feed_batch']),
             disk_queue_buffer=get_int('hash', 'disk_queue_buffer',
@@ -923,6 +971,13 @@ class Config:
         add('; client_id = 1')
         add('; remote = C:\\Downloads')
         add('; local = E:\\Downloads')
+        add('')
+        add('; Тип дисков: single — 1 поток чтения, raid — 3 потока,')
+        add('; или число потоков. Windows — буква диска, Linux — любая папка')
+        add('; на этом диске. Диски без строки читаются с readers_per_disk.')
+        add('; Заполняется мастером настройки (hashd --setup).')
+        add('; [disks]')
+        add('; D = raid')
         add('')
         add('; Переопределение корня загрузок для клиентов без save_path.')
         add('; [root-1]')
