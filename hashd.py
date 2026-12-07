@@ -32,11 +32,12 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-__version__ = '1.7.1'
+__version__ = '1.7.2'
 
 try:
     from rich.console import Console
     from rich.logging import RichHandler
+    from rich.text import Text
 except ImportError:
     print('Ошибка: требуется rich. Установите: python -m pip install rich',
           file=sys.stderr)
@@ -44,7 +45,8 @@ except ImportError:
 
 from config import (
     Config, upgrade_settings_ini, ClientConfig, DISK_KIND_READERS, enabled,
-    ini_value, quote_ini_value, _UPGRADEABLE,
+    ini_value, LogFormatter, quote_ini_value, set_log_timezone, TIME_FORMAT,
+    to_log_tz, _UPGRADEABLE,
 )
 from core import Http, RequestError, TorrentClient
 from engine import Hasher, lower_priority, _short_error_msg
@@ -57,6 +59,7 @@ CONFIG_FILENAME = 'config.ini'
 BROKEN_LOG_FILENAME = 'broken.log'
 ERRORS_LOG_FILENAME = 'errors.log'
 ALIEN_LOG_FILENAME = 'alien.log'
+MAIN_LOG_FILENAME = 'hashd.log'
 
 log = logging.getLogger('hashd')
 
@@ -142,22 +145,50 @@ def migrate_config_to_settings(config_path: Path, settings_path: Path,
                   'config.ini больше не читается.[/]\n')
 
 
+def _file_handler(path: Path, level: int,
+                  with_level: bool = True) -> logging.FileHandler:
+    """Файл открывается при первой записи: пустой (или отсутствующий)
+    файл значит, что писать было нечего."""
+    handler = logging.FileHandler(path, encoding='utf-8', delay=True)
+    handler.setLevel(level)
+    handler.setFormatter(LogFormatter(with_level=with_level))
+    return handler
+
+
 def _setup_file_logger(name: str, filename: str, state_dir: Path,
-                       level: int = logging.INFO) -> logging.Logger:
-    """File logger со startup-строкой (доказательство, что файл создан и
-    путь правильный). FileHandler флашит на каждом emit по умолчанию."""
+                       level: int = logging.INFO,
+                       handler: logging.Handler | None = None
+                       ) -> logging.Logger:
     logger = logging.getLogger(name)
     logger.propagate = False
     logger.setLevel(level)
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    path = state_dir / filename
-    handler = logging.FileHandler(path, encoding='utf-8', delay=False)
-    handler.setFormatter(logging.Formatter(
-        '%(asctime)s %(levelname)s %(message)s', datefmt='%Y-%m-%d %H:%M:%S'))
-    logger.addHandler(handler)
-    logger.info('=== %s: %s opened at %s ===',
-                name, path, time.strftime('%Y-%m-%d %H:%M:%S'))
-    handler.flush()
+    logger.addHandler(handler or _file_handler(state_dir / filename, level,
+                                               with_level=False))
+    return logger
+
+
+def setup_main_log(state_dir: Path, level: int) -> None:
+    """hashd.log: всё, что hashd показывает на экране (проходы, раздачи,
+    перепроверки, перекачки, старт с версией и причина каждой остановки)."""
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    logging.getLogger('hashd').addHandler(
+        _file_handler(state_dir / MAIN_LOG_FILENAME, level))
+
+
+def setup_errors_log(state_dir: Path) -> logging.Logger:
+    """errors.log: только настоящие ошибки — отправка в Keepers API,
+    бэкап базы, сбои (log.exception / log.error в hashd)."""
+    # Один обработчик (один открытый файл) на оба источника: логгер
+    # hashd.errors и ERROR-записи основного логгера hashd.
+    handler = _file_handler(state_dir / ERRORS_LOG_FILENAME, logging.WARNING)
+    handler.addFilter(lambda record: record.name == 'hashd.errors'
+                      or (record.name == 'hashd'
+                          and record.levelno >= logging.ERROR))
+    logger = _setup_file_logger('hashd.errors', ERRORS_LOG_FILENAME,
+                                state_dir, level=logging.WARNING,
+                                handler=handler)
+    logging.getLogger('hashd').addHandler(handler)
     return logger
 
 
@@ -165,13 +196,59 @@ def setup_broken_log(state_dir: Path) -> logging.Logger:
     return _setup_file_logger('hashd.broken', BROKEN_LOG_FILENAME, state_dir)
 
 
-def setup_errors_log(state_dir: Path) -> logging.Logger:
-    return _setup_file_logger('hashd.errors', ERRORS_LOG_FILENAME, state_dir,
-                              level=logging.WARNING)
-
-
 def setup_alien_log(state_dir: Path) -> logging.Logger:
     return _setup_file_logger('hashd.alien', ALIEN_LOG_FILENAME, state_dir)
+
+
+LOGS_CLEANED_KEY = 'logs_cleaned_v172'
+_OPENED_AT_RE = re.compile(r'=== hashd\.(?:broken|errors|alien): .* opened at .* ===\s*$')
+_OLD_RECORD_RE = re.compile(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [A-Z]+ ')
+# Настоящие ошибки v1.7.1 в errors.log; всё остальное там — найденные
+# и обработанные проблемы раздач, они уже есть в broken.log.
+_REAL_ERROR_PREFIXES = ('Отправка в API', 'HTTP 413', 'Бэкап')
+
+
+def cleanup_logs_v172(state_dir: Path) -> tuple[int, int]:
+    """Один раз при переходе на v1.7.2: из errors.log уходят обработанные
+    проблемы раздач (они есть в broken.log), настоящие ошибки остаются;
+    из всех логов уходят строки «=== … opened at … ===».
+    Возвращает (оставлено записей errors.log, убрано строк)."""
+    removed = kept = 0
+    for name in (ERRORS_LOG_FILENAME, BROKEN_LOG_FILENAME,
+                 ALIEN_LOG_FILENAME):
+        path = state_dir / name
+        try:
+            lines = path.read_text(encoding='utf-8',
+                                   errors='replace').splitlines()
+        except OSError:
+            continue
+        out: list[str] = []
+        keep_record = True
+        for line in lines:
+            if _OPENED_AT_RE.search(line):
+                removed += 1
+                keep_record = False
+                continue
+            if name == ERRORS_LOG_FILENAME:
+                m = _OLD_RECORD_RE.match(line)
+                if m:
+                    message = line[m.end():]
+                    keep_record = message.startswith(_REAL_ERROR_PREFIXES)
+                    if keep_record:
+                        kept += 1
+                if not keep_record:
+                    removed += 1
+                    continue
+            out.append(line)
+        if len(out) == len(lines):
+            continue
+        tmp = path.with_name(path.name + '.tmp')
+        tmp.write_text('\n'.join(out) + ('\n' if out else ''),
+                       encoding='utf-8')
+        os.replace(tmp, path)
+        if not out:
+            path.unlink()
+    return kept, removed
 
 
 # --- Мастер настройки --------------------------------------------------
@@ -962,16 +1039,18 @@ class SetupWizard:
         a['broken_tag'] = self.ask_text('Метка для битых раздач?',
                                         a['broken_tag'])
         self.say()
-        self.explain('Метка «verified» ставится на раздачи, прошедшие '
-                     'проверку.')
+        self.explain('Метка «Verified» ставится на раздачи, прошедшие '
+                     'полную проверку,\nкогда все их хэши приняты Keepers '
+                     'API.')
         a['verified_tag_enabled'] = self.ask_yes(
-            'Ставить метку verified?', a['verified_tag_enabled'])
+            'Ставить метку Verified?', a['verified_tag_enabled'])
         if a['redownload_broken']:
             self.say()
-            self.explain('redownloading — раздача перекачивается, '
-                         'redownloaded — перекачка завершена.')
+            self.explain('«Recheck + Redownload» — раздача перекачивается, '
+                         '«Redownloaded» —\nперекачана и ждёт полной '
+                         'проверки hashd.')
             a['redownload_tags'] = self.ask_yes(
-                'Ставить метки redownloading / redownloaded?',
+                'Ставить метки Recheck + Redownload / Redownloaded?',
                 a['redownload_tags'])
 
     def step_rhythm(self) -> None:
@@ -1201,6 +1280,11 @@ def _interactive() -> bool:
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
+def _rich_time(dt) -> Text:
+    """Время на экране: [ДД/ММ/ГГГГ чч:мм:сс] в [runtime] timezone."""
+    return Text(to_log_tz(dt.timestamp()).strftime(f'[{TIME_FORMAT}]'))
+
+
 def main(argv: list[str] | None = None) -> int:
     setup_requested = handle_special_args(argv if argv is not None else sys.argv)
     console = Console()
@@ -1208,8 +1292,12 @@ def main(argv: list[str] | None = None) -> int:
         level=logging.INFO,
         format='%(message)s',
         handlers=[RichHandler(console=console, rich_tracebacks=True,
-                              show_time=True, show_path=False, markup=False)],
+                              show_time=True, show_path=False, markup=False,
+                              log_time_format=_rich_time)],
     )
+    # Строки только для hashd.log (extra={'file_only': True}) — не на экран.
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(lambda record: not getattr(record, 'file_only', False))
 
     script = script_dir()
     settings_path = script / SETTINGS_FILENAME
@@ -1251,17 +1339,20 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
     # Автообновление settings.ini: добавить недостающие опции из новых версий
-    # и удалить устаревшие. Существующие значения и комментарии сохраняются.
-    # Если изменений нет — обе цифры 0, ничего не пишем в лог.
+    # и удалить устаревшие; при переходе на v1.7.2 — новые имена меток и
+    # значения по умолчанию. Остальные значения и комментарии сохраняются.
+    settings_note = ''
     try:
-        added, removed = upgrade_settings_ini(settings_path)
-        if added or removed:
-            parts: list[str] = []
-            if added:
-                parts.append(f'добавлено {added} новых')
-            if removed:
-                parts.append(f'удалено {removed} устаревших')
-            log.info('settings.ini: %s опций.', ', '.join(parts))
+        added, removed, changed = upgrade_settings_ini(settings_path)
+        parts: list[str] = []
+        if added:
+            parts.append(f'добавлено {added} новых')
+        if removed:
+            parts.append(f'удалено {removed} устаревших')
+        if changed:
+            parts.append(f'обновлено {changed} значений для v{__version__}')
+        if parts:
+            settings_note = f'settings.ini: {", ".join(parts)} опций.'
     except (OSError, ValueError) as exc:
         log.warning('settings.ini: не удалось автообновить: %s', exc)
 
@@ -1279,11 +1370,13 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = Config.from_settings_ini(settings_path)
     except (ValueError, OSError, configparser.Error) as exc:
+        if settings_note:
+            log.info(settings_note)
         return fatal(console, f'Ошибка в {SETTINGS_FILENAME}:\n{exc}')
 
-    logging.getLogger().setLevel(
-        getattr(logging, config.log_level.upper(), logging.INFO)
-    )
+    set_log_timezone(config.timezone)
+    level = getattr(logging, config.log_level.upper(), logging.INFO)
+    logging.getLogger().setLevel(level)
 
     if config.state_dir is None:
         config.state_dir = settings_path.parent / 'hashd-state'
@@ -1295,12 +1388,31 @@ def main(argv: list[str] | None = None) -> int:
         ).hexdigest()
         with ProcessLock(config.state_dir / 'worker.lock'):
             state = State(config.state_dir, identity)
-            broken_log = setup_broken_log(config.state_dir)
+            cleaned = None
+            if not state.flag(LOGS_CLEANED_KEY):
+                if state.migrated_v172:
+                    cleaned = cleanup_logs_v172(config.state_dir)
+                state.set_flag(LOGS_CLEANED_KEY)
+            setup_main_log(config.state_dir, level)
             errors_log = setup_errors_log(config.state_dir)
+            broken_log = setup_broken_log(config.state_dir)
             alien_log = setup_alien_log(config.state_dir)
 
-            log.debug('state: %s (state.sqlite, errors.log, broken.log, '
-                      'alien.log, waiting.log)', config.state_dir)
+            log.info('hashd %s запущен. Настройки: %s; база и логи: %s '
+                     '(hashd.log, errors.log, broken.log, alien.log, '
+                     'waiting.log).', __version__, settings_path,
+                     config.state_dir)
+            if settings_note:
+                log.info(settings_note)
+            if state.migrated_v172:
+                log.info('База переведена на v%s: учёт проблем, попыток, '
+                         'Verified и перекачек.', __version__)
+            if cleaned is not None:
+                kept, dropped = cleaned
+                log.info('Логи v1.7.1 почищены: из errors.log убраны '
+                         'обработанные проблемы раздач (они есть в '
+                         'broken.log), оставлено ошибок: %d; убрано строк: '
+                         '%d.', kept, dropped)
 
             print_banner(console)
             lower_priority()
@@ -1313,18 +1425,26 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(signal.SIGTERM, interrupt)
             code = hasher.run()
 
+        if config.once:
+            log.info('Остановка: один проход завершён (once = true)%s.',
+                     '' if code == 0 else f', код {code}')
         if config.once and code == 0:
             wait_if_tty(console, 'Готово. Нажмите Enter для выхода...')
         elif code not in (0, 130):
             wait_if_tty(console)
         return code
     except KeyboardInterrupt:
-        log.info('Остановлено. Принятые API хэши остаются в кэше; '
-                 'непринятые результаты и очередь будут удалены при следующем '
-                 'запуске.')
+        log.info('Остановка: Ctrl+C или сигнал остановки. Принятые Keepers '
+                 'API хэши остаются в кэше; непринятые результаты и '
+                 'очередь будут удалены при следующем запуске.')
         return 130
     except (ValueError, OSError, configparser.Error, sqlite3.Error) as exc:
+        log.error('Остановка: ошибка: %s', exc)
         return fatal(console, f'Ошибка: {exc}')
+    except Exception as exc:
+        log.exception('Остановка: сбой hashd: %s', exc)
+        wait_if_tty(console)
+        return 2
     finally:
         if state:
             # State.close() закрывает и writer-соединение (self.db), и

@@ -16,6 +16,7 @@ import stat
 import time
 from typing import Any
 
+from config import fmt_ts
 from workers import _normalize_for_match, long_path
 
 
@@ -145,7 +146,9 @@ def _prefixes(path: str) -> set[str]:
     return result
 
 
-def local_root(config, torrent) -> Path:
+def mapped_save_path(config, torrent) -> Path:
+    """Папка раздачи на этой машине: save_path клиента ([root-N]) после
+    [path-map-N]. Не проверяет, что папка есть."""
     base = config.roots.get(torrent.client_id, torrent.save_path)
     if not base:
         raise ValueError(
@@ -161,7 +164,20 @@ def local_root(config, torrent) -> Path:
                 left == right or left.startswith(right + '/')):
             base = pm.local + normalized[len(prefix):]
             break
-    root = Path(base).expanduser().resolve(strict=True)
+    return Path(base).expanduser()
+
+
+def place_exists(config, torrent) -> bool:
+    """Диск и папка раздачи на месте (до любых действий с раздачей
+    в ошибке: перепроверка на пропавшем диске нашла бы 0%)."""
+    try:
+        return mapped_save_path(config, torrent).is_dir()
+    except (OSError, ValueError):
+        return False
+
+
+def local_root(config, torrent) -> Path:
+    root = mapped_save_path(config, torrent).resolve(strict=True)
     if not root.is_dir() or root == Path(root.anchor):
         raise ValueError('Корень загрузок недоступен или является корнем ФС.')
     return root
@@ -841,45 +857,63 @@ def match_torrent(
 
 def write_waiting_report(
     state_dir: Path,
+    problems: list[dict[str, str]],
     details: dict[str, tuple[int, list[tuple[str, str, int, int | None]]]],
 ) -> None:
+    """waiting.log — отчёт о проблемах, переписывается каждый проход.
+    problems: раздачи, которые hashd считает проблемными (!broken!), с
+    этапом, причиной, началом и числом попыток; решённая выпадает из
+    отчёта (её история — в broken.log). details: раздачи в ожидании
+    файлов (не проблема) и недостающие файлы."""
     path = state_dir / 'waiting.log'
+    tmp = path.with_name(path.name + '.tmp')
+    out: list[str] = []
+    w = out.append
+    total_missing = sum(len(m) for _, m in details.values())
+    w(f'=== hashd: проблемы и ожидание — {fmt_ts()} ===\n')
+    w(f'Проблемных раздач: {len(problems)}; ждут файлов: '
+      f'{len(details)} (файлов {total_missing}).\n\n')
+
+    w('Проблемы:\n')
+    if not problems:
+        w('  (нет)\n')
+    for p in problems:
+        w(f'\n{p["hash"]}  «{p["name"]}»\n')
+        for key, title in (('client', 'клиент'), ('stage', 'этап'),
+                           ('reason', 'причина'), ('since', 'с'),
+                           ('tries', 'попыток'), ('note', 'что дальше')):
+            if p.get(key):
+                w(f'  {title + ":":<11} {p[key]}\n')
+
+    w('\nЖдут файлов (раздача неполная или файлы не найдены):\n')
+    if not details:
+        w('  (нет)\n')
+    else:
+        w('  Причины:\n')
+        w('    not_in_native            — путь не найден в client.files()\n')
+        w('    not_regular              — на диске не обычный файл\n')
+        w('    incomplete_and_missing   — недокачан, файла нет на диске\n')
+        w('    plan_error               — не удалось получить client.files()\n')
+        w('    qbittorrent_mangled      — native испорчен qBittorrent\n')
+        w('                               (Force recheck или перекачать)\n')
+    for h in sorted(details):
+        total_files, missing = details[h]
+        by_reason: dict[str, int] = {}
+        for _p, reason, _e, _d in missing:
+            key = reason.split(':', 1)[0]
+            by_reason[key] = by_reason.get(key, 0) + 1
+        summary = ', '.join(f'{r}:{n}' for r, n in sorted(by_reason.items()))
+        w(f'\ntorrent={h} missing={len(missing)}/{total_files} '
+          f'({summary})\n')
+        for p, reason, expected, disk in missing:
+            if disk is not None:
+                w(f'  path={p} reason={reason} expected={expected} '
+                  f'disk={disk}\n')
+            else:
+                w(f'  path={p} reason={reason} expected={expected}\n')
     try:
-        with path.open('w', encoding='utf-8') as f:
-            ts = time.strftime('%Y-%m-%d %H:%M:%S')
-            total_missing = sum(len(m) for _, m in details.values())
-            f.write(f'=== waiting report at {ts} ===\n')
-            f.write(f'torrents={len(details)} files_missing={total_missing}\n\n')
-            if not details:
-                f.write('(нет waiting торрентов)\n')
-                return
-
-            f.write('Причины:\n')
-            f.write('  not_in_native            — путь не найден в client.files()\n')
-            f.write('  not_regular              — на диске не обычный файл\n')
-            f.write('  incomplete_and_missing   — недокачан, файла нет на диске\n')
-            f.write('  plan_error               — не удалось получить client.files()\n')
-            f.write('  qbittorrent_mangled      — native испорчен qBittorrent\n')
-            f.write('                             (Force recheck или перекачать)\n')
-            f.write('\n')
-
-            for h in sorted(details):
-                total_files, missing = details[h]
-                by_reason: dict[str, int] = {}
-                for _p, reason, _e, _d in missing:
-                    key = reason.split(':', 1)[0]
-                    by_reason[key] = by_reason.get(key, 0) + 1
-                summary = ', '.join(f'{r}:{n}'
-                                    for r, n in sorted(by_reason.items()))
-                f.write(f'torrent={h} missing={len(missing)}/{total_files} '
-                        f'({summary})\n')
-                for p, reason, expected, disk in missing:
-                    if disk is not None:
-                        f.write(f'  path={p} reason={reason} '
-                                f'expected={expected} disk={disk}\n')
-                    else:
-                        f.write(f'  path={p} reason={reason} '
-                                f'expected={expected}\n')
-                f.write('\n')
+        with tmp.open('w', encoding='utf-8') as f:
+            f.write(''.join(out))
+        os.replace(tmp, path)
     except OSError as exc:
         log.warning('Не удалось записать waiting.log: %s', exc)

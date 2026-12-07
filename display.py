@@ -115,6 +115,12 @@ class HashLive:
         # Общий прогресс хэширования (для блока «Итог»)
         self._hash_total_files = 0
         self._hash_total_bytes = 0
+        # Обнаружение: клиенты прочитаны / все, торренты / в прошлый раз
+        self._disc_active = False
+        self._disc_done = 0
+        self._disc_total = 0
+        self._disc_seen = 0
+        self._disc_goal = 0
         # Общий прогресс планирования (для блока «План»)
         self._plan_total = 0
         self._plan_done = 0
@@ -178,6 +184,19 @@ class HashLive:
             self._recheck_queued = queued
             self._recheck_ok = ok
             self._recheck_fail = fail
+
+    def set_discover(self, done: int, total: int, seen: int,
+                     goal: int) -> None:
+        with self._lock:
+            self._disc_active = True
+            self._disc_done = done
+            self._disc_total = total
+            self._disc_seen = seen
+            self._disc_goal = goal
+
+    def clear_discover(self) -> None:
+        with self._lock:
+            self._disc_active = False
 
     def set_hash_total(self, files: int, bytes_: int) -> None:
         """Размер всей очереди хэширования (все диски).
@@ -273,8 +292,14 @@ class HashLive:
             plan_total = self._plan_total
             plan_done = self._plan_done
             plan_start_ts = self._plan_start_ts
+            disc = ((self._disc_done, self._disc_total, self._disc_seen,
+                     self._disc_goal) if self._disc_active else None)
 
         yield Text(header, style='bold')
+
+        if disc is not None:
+            yield Text()
+            yield from self._render_discover(*disc)
 
         if loading_active:
             yield Text()
@@ -344,6 +369,28 @@ class HashLive:
             Text(f'{pct*100:5.1f}% ', style='bold'),
             Text(step, style='italic'),
         )
+
+    @staticmethod
+    def _render_discover(done: int, total: int, seen: int, goal: int):
+        """Обнаружение: клиенты прочитаны из всех; торренты — из числа
+        в прошлый раз (в первый запуск неизвестно — только клиенты)."""
+        width = 22
+        pct = done / max(1, total)
+        yield Text.assemble(
+            Text(f'{"Клиенты":<9}', style='bold cyan'),
+            _bar(pct, width),
+            Text(f' {f"{done}/{total}":<22}'),
+            Text(f'{pct*100:5.1f}%', style='bold'),
+        )
+        if goal > 0:
+            goal = max(goal, seen)
+            pct = seen / goal
+            yield Text.assemble(
+                Text(f'{"Торренты":<9}', style='bold cyan'),
+                _bar(pct, width),
+                Text(f' {f"{seen:,}/{goal:,}".replace(",", " "):<22}'),
+                Text(f'{pct*100:5.1f}%', style='bold'),
+            )
 
     @staticmethod
     def _render_overall(devices: list, total_files: int,

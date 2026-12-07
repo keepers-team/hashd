@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import time
 from typing import Any
 import urllib.parse
 
@@ -39,18 +40,26 @@ DEFAULTS = dict(
     max_attempts=5,
     api_concurrency=1,
     broken_tag='!broken!',
+    recheck_tag='Recheck',
     broken_recheck_hours=24.0,
     alien_recheck_hours=72.0,
-    backup_interval_minutes=120.0,
+    backup_interval_minutes=1440.0,
     redownload_broken=False,
     redownload_immediately=False,
-    verified_tag_enabled=False,
-    verified_tag='verified',
+    verified_tag_enabled=True,
+    verified_tag='Verified',
     redownloaded_tag_enabled=True,
-    redownloaded_tag='redownloaded',
+    redownloaded_tag='Redownloaded',
     redownloading_tag_enabled=True,
-    redownloading_tag='redownloading',
+    redownloading_tag='Recheck + Redownload',
+    timezone='local',
 )
+
+# Метки v1.7.1 и раньше (имена по умолчанию). При первом запуске v1.7.2
+# торренты с этими метками получают новые имена (см. Hasher._rename_old_tags).
+OLD_VERIFIED_TAG = 'verified'
+OLD_REDOWNLOADED_TAG = 'redownloaded'
+OLD_REDOWNLOADING_PART = 'redownloading'
 
 
 _UPGRADEABLE: dict[str, list[tuple[str, str, list[str]]]] = {
@@ -89,12 +98,12 @@ _UPGRADEABLE: dict[str, list[tuple[str, str, list[str]]]] = {
             '; Хэшировать недокачанные торренты (только полные файлы).',
         ]),
         ('recheck_suspicious', 'true', [
-            '; При проблемах piece-check отправлять торрент в recheck qBittorrent.',
-            '; true  — попросить qBittorrent пересчитать pieces; если 100% —',
-            ';         доверяем и шлём SHA256 в API (без v1 SHA1).',
-            ';         Если < 100% — broken + !broken! + purge результатов.',
-            '; false — при проблемах сразу broken (без recheck).',
-            '; Применяется только к торрентам с progress >= 0.99.',
+            '; Проблемную раздачу отправлять на перепроверку в qBittorrent.',
+            '; true  — qBittorrent пересчитывает куски; 100% — hashd',
+            ';         проверяет раздачу и шлёт SHA256 в Keepers API;',
+            ';         меньше 100% — перекачка (redownload_broken) или',
+            ';         только метка broken_tag.',
+            '; false — проблемная раздача сразу получает только broken_tag.',
         ]),
         ('decoding_encodings', 'utf-8,cp1251,koi8-r', [
             '; Порядок кодировок при разборе .torrent.',
@@ -133,7 +142,7 @@ _UPGRADEABLE: dict[str, list[tuple[str, str, list[str]]]] = {
         ('plan_concurrency', '32', [
             '; Сколько торрентов планировать одновременно.',
         ]),
-        ('client_requests_per_second', '100', [
+        ('client_requests_per_second', '500', [
             '; Максимальное число запросов к API клиента в секунду.',
             '; ВНИМАНИЕ: для старых qBittorrent (< 5.0) принудительно',
             '; ставится 1, иначе клиент падает.',
@@ -142,23 +151,29 @@ _UPGRADEABLE: dict[str, list[tuple[str, str, list[str]]]] = {
             '; Задержки между повторами при сетевых сбоях клиента.',
         ]),
         ('broken_tag', '!broken!', [
-            '; Метка qBittorrent для торрентов с битыми файлами.',
+            '; Метка проблемной раздачи: файлы не найдены или короче, битые',
+            '; куски, ошибка в qBittorrent. Стоит, пока раздача не станет',
+            '; Verified.',
+        ]),
+        ('recheck_tag', 'Recheck', [
+            '; Раздача ждёт перепроверки или перепроверяется (qBittorrent',
+            '; или самим hashd). Пусто — не ставить.',
         ]),
         ('broken_recheck_hours', '24', [
-            '; Через сколько часов перепроверять broken торренты.',
+            '; Через сколько часов снова пробовать проблемную раздачу.',
+            '; Раздача, которую уже перепроверяли и перекачивали, пробуется',
+            '; снова, когда в ней что-то изменилось (или раз в 7 дней).',
         ]),
         ('alien_recheck_hours', '72', [
             '; Через сколько часов перепроверять alien торренты.',
         ]),
         ('redownload_broken', 'false', [
-            '; Перекачивать broken-торрент после recheck qBittorrent.',
-            '; false — после recheck FAIL торрент остаётся остановленным',
-            ';         (плюс метка broken_tag).',
-            '; true  — после recheck FAIL qBittorrent возобновляет загрузку',
-            ';         (перекачивает битые куски). Перекачка запускается',
-            ';         один раз на торрент; повторно не триггерится.',
-            '; После завершения перекачки (progress=100%) торрент',
-            '; автоматически возвращается в plan → piece-check.',
+            '; Перекачивать раздачу, если перепроверка нашла битые куски.',
+            '; false — раздача остаётся с меткой broken_tag.',
+            '; true  — qBittorrent докачивает битые куски (один раз на',
+            ';         раздачу). После 100% hashd проверяет раздачу заново.',
+            '; Перекачка, которая 5 дней работы стоит на месте, считается',
+            '; неудачной: остаётся только broken_tag.',
         ]),
         ('redownload_immediately', 'false', [
             '; Запускать force recheck + redownload сразу',
@@ -166,37 +181,39 @@ _UPGRADEABLE: dict[str, list[tuple[str, str, list[str]]]] = {
             '; Результат ловится через tags_reconcile_minutes.',
             '; Если false — recheck делается в конце прохода.',
         ]),
-        ('verified_tag_enabled', 'false', [
-            '; Ставить метку verified_tag торрентам, которые прошли',
-            '; piece-check и полностью отправлены в API (все SHA256',
-            '; accepted=1).',
+        ('verified_tag_enabled', 'true', [
+            '; Ставить метку verified_tag раздачам, которые прошли полную',
+            '; проверку hashd, и все их хэши приняты Keepers API.',
+            '; Ставится один раз; снятая вручную не возвращается.',
         ]),
-        ('verified_tag', 'verified', [
-            '; Имя метки для verified. Используется только при',
-            '; verified_tag_enabled = true.',
+        ('verified_tag', 'Verified', [
+            '; Имя метки для проверенных раздач.',
         ]),
         ('redownloaded_tag_enabled', 'true', [
-            '; Ставить метку redownloaded_tag торрентам, которые были',
-            '; broken, перекачаны и теперь проходят piece-check (status=done).',
-            '; Заменяет verified_tag: если включены обе — навешивается',
-            '; только redownloaded_tag.',
+            '; Ставить метку redownloaded_tag (вместе с broken_tag), когда',
+            '; перекачка дошла до 100%: раздача ждёт полной проверки hashd',
+            '; и приёма хэшей Keepers API. Потом метки снимаются, ставится',
+            '; verified_tag. Нужно redownload_broken = true.',
         ]),
-        ('redownloaded_tag', 'redownloaded', [
-            '; Имя метки для redownloaded. Используется только при',
-            '; redownloaded_tag_enabled = true.',
+        ('redownloaded_tag', 'Redownloaded', [
+            '; Имя метки для перекачанных раздач, ждущих проверки.',
         ]),
         ('redownloading_tag_enabled', 'true', [
-            '; Ставить комбинированную метку (broken_tag + redownloading_tag)',
-            '; торрентам, которые прямо сейчас перекачиваются после recheck FAIL.',
-            '; Требует redownload_broken = true. Снимается',
-            '; автоматически после завершения перекачки (progress=100%).',
+            '; Ставить метку redownloading_tag (вместо recheck_tag), пока',
+            '; раздача перекачивается. Нужно redownload_broken = true.',
         ]),
-        ('redownloading_tag', 'redownloading', [
-            '; Вторая часть комбинированной метки (например, "!broken! + redownloading").',
-            '; Используется только при redownloading_tag_enabled = true.',
+        ('redownloading_tag', 'Recheck + Redownload', [
+            '; Имя метки для перекачиваемых раздач.',
         ]),
         ('log_level', 'info', [
             '; debug | info | warning | error',
+        ]),
+        ('timezone', 'local', [
+            '; Часовой пояс времени в логах и на экране.',
+            '; local — как в системе (с летним/зимним временем);',
+            '; смещение: +03:00, -05:30, UTC;',
+            '; имя зоны: Europe/Moscow (на Windows нужен пакет tzdata:',
+            '; python -m pip install tzdata).',
         ]),
         ('once', 'false', [
             '; true — один проход и выход.',
@@ -209,8 +226,9 @@ _UPGRADEABLE: dict[str, list[tuple[str, str, list[str]]]] = {
         ]),
     ],
     'backup': [
-        ('interval_minutes', '30', [
+        ('interval_minutes', '1440', [
             '; Интервал бэкапа state.sqlite, минуты. 0 — отключить.',
+            '; Бэкап делается, только если база изменилась с прошлого.',
         ]),
         ('dir', '', [
             '; Каталог для файла бэкапа (state-backup.sqlite).',
@@ -221,6 +239,120 @@ _UPGRADEABLE: dict[str, list[tuple[str, str, list[str]]]] = {
 _REMOVED_KEYS: dict[str, list[str]] = {
     'runtime': ['pending_threshold'],
 }
+
+# Переход на v1.7.2 делается один раз: в тот запуск, когда в settings.ini
+# ещё нет [runtime] timezone (её добавляет v1.7.2). Значения, равные
+# прежним умолчаниям, получают новые; выбранные пользователем остаются.
+_V172_MARKER = ('runtime', 'timezone')
+_VALUE_UPGRADES: dict[tuple[str, str], dict[str, str]] = {
+    ('runtime', 'verified_tag'): {'verified': 'Verified'},
+    ('runtime', 'redownloaded_tag'): {'redownloaded': 'Redownloaded'},
+    ('runtime', 'redownloading_tag'): {'redownloading': 'Recheck + Redownload'},
+    ('runtime', 'client_requests_per_second'): {'100': '500'},
+    ('backup', 'interval_minutes'): {'30': '1440'},
+}
+# verified_tag_enabled: в v1.7.2 метка Verified включена у всех.
+_FORCE_TRUE_V172 = {('runtime', 'verified_tag_enabled')}
+
+# Комментарии v1.7.1 к опциям, смысл которых изменился. Блок комментариев
+# над опцией заменяется новым, только если совпадает с прежним дословно.
+_OLD_COMMENTS: dict[tuple[str, str], list[str]] = {
+    ('hash', 'recheck_suspicious'): [
+        '; При проблемах piece-check отправлять торрент в recheck qBittorrent.',
+        '; true  — попросить qBittorrent пересчитать pieces; если 100% —',
+        ';         доверяем и шлём SHA256 в API (без v1 SHA1).',
+        ';         Если < 100% — broken + !broken! + purge результатов.',
+        '; false — при проблемах сразу broken (без recheck).',
+        '; Применяется только к торрентам с progress >= 0.99.',
+    ],
+    ('runtime', 'broken_tag'): [
+        '; Метка qBittorrent для торрентов с битыми файлами.',
+    ],
+    ('runtime', 'broken_recheck_hours'): [
+        '; Через сколько часов перепроверять broken торренты.',
+    ],
+    ('runtime', 'redownload_broken'): [
+        '; Перекачивать broken-торрент после recheck qBittorrent.',
+        '; false — после recheck FAIL торрент остаётся остановленным',
+        ';         (плюс метка broken_tag).',
+        '; true  — после recheck FAIL qBittorrent возобновляет загрузку',
+        ';         (перекачивает битые куски). Перекачка запускается',
+        ';         один раз на торрент; повторно не триггерится.',
+        '; После завершения перекачки (progress=100%) торрент',
+        '; автоматически возвращается в plan → piece-check.',
+    ],
+    ('runtime', 'verified_tag_enabled'): [
+        '; Ставить метку verified_tag торрентам, которые прошли',
+        '; piece-check и полностью отправлены в API (все SHA256',
+        '; accepted=1).',
+    ],
+    ('runtime', 'verified_tag'): [
+        '; Имя метки для verified. Используется только при',
+        '; verified_tag_enabled = true.',
+    ],
+    ('runtime', 'redownloaded_tag_enabled'): [
+        '; Ставить метку redownloaded_tag (вместе с broken_tag), когда',
+        '; перекачка дошла до 100%: раздача ждёт полной проверки hashd',
+        '; и приёма хэшей Keepers API. Потом метки снимаются, ставится',
+        '; verified_tag. Нужно redownload_broken = true.',
+    ],
+    ('runtime', 'redownloaded_tag'): [
+        '; Имя метки для перекачанных раздач, ждущих проверки.',
+        '; Используется только при redownloaded_tag_enabled = true.',
+    ],
+    ('runtime', 'redownloading_tag_enabled'): [
+        '; Ставить комбинированную метку (broken_tag + redownloading_tag)',
+        '; торрентам, которые прямо сейчас перекачиваются после recheck FAIL.',
+        '; Требует redownload_broken = true. Снимается',
+        '; автоматически после завершения перекачки (progress=100%).',
+    ],
+    ('runtime', 'redownloading_tag'): [
+        '; Вторая часть комбинированной метки (например, "!broken! + redownloading").',
+        '; Используется только при redownloading_tag_enabled = true.',
+    ],
+    ('backup', 'interval_minutes'): [
+        '; Интервал бэкапа state.sqlite, минуты. 0 — отключить.',
+    ],
+}
+
+
+def _upgrade_values_v172(lines: list[str], section_re, key_re) -> int:
+    """Переход на v1.7.2: новые имена меток и значения по умолчанию,
+    новые комментарии. Возвращает число изменённых опций."""
+    new_comments = {(sec, k): c for sec, entries in _UPGRADEABLE.items()
+                    for k, _d, c in entries}
+    changed = 0
+    replace_blocks: list[tuple[int, int, list[str]]] = []
+    cur: str | None = None
+    value_re = re.compile(r'^(\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*)(.*?)\s*$')
+    for i, line in enumerate(lines):
+        m = section_re.match(line)
+        if m:
+            cur = m.group(1)
+            continue
+        km = key_re.match(line)
+        if not km or cur is None:
+            continue
+        key = (cur, km.group(1).lower())
+        vm = value_re.match(line)
+        if vm:
+            old = ini_value(vm.group(2))
+            new = None
+            if key in _FORCE_TRUE_V172 and not enabled(old):
+                new = 'true'
+            elif old in _VALUE_UPGRADES.get(key, {}):
+                new = _VALUE_UPGRADES[key][old]
+            if new is not None and new != old:
+                lines[i] = vm.group(1) + quote_ini_value(new)
+                changed += 1
+        old_block = _OLD_COMMENTS.get(key)
+        if old_block:
+            start = _find_comment_block_start(lines, i)
+            if [ln.rstrip() for ln in lines[start:i]] == old_block:
+                replace_blocks.append((start, i, new_comments[key]))
+    for start, end, block in sorted(replace_blocks, reverse=True):
+        lines[start:end] = block
+    return changed
 
 
 def _find_comment_block_start(lines: list[str], key_idx: int) -> int:
@@ -236,10 +368,12 @@ def _find_comment_block_start(lines: list[str], key_idx: int) -> int:
     return 0
 
 
-def upgrade_settings_ini(path: Path) -> tuple[int, int]:
-    """Дополнить settings.ini недостающими опциями, удалить устаревшие."""
+def upgrade_settings_ini(path: Path) -> tuple[int, int, int]:
+    """Дополнить settings.ini недостающими опциями, удалить устаревшие.
+    При переходе на v1.7.2 — новые значения по умолчанию (см.
+    _upgrade_values_v172). Возвращает (добавлено, удалено, изменено)."""
     if not path.exists():
-        return 0, 0
+        return 0, 0, 0
     text = path.read_text(encoding='utf-8')
     lines = text.split('\n')
     section_re = re.compile(r'^\s*\[([^\]\s]+)\]\s*(?:[;#].*)?$')
@@ -266,6 +400,11 @@ def upgrade_settings_ini(path: Path) -> tuple[int, int]:
         return secs, ends
 
     sections, section_end = _scan_sections(lines)
+    changed_count = 0
+    marker_sec, marker_key = _V172_MARKER
+    if marker_key not in sections.get(marker_sec, set()):
+        changed_count = _upgrade_values_v172(lines, section_re, key_re)
+        sections, section_end = _scan_sections(lines)
     removed_count = 0
     lines_to_delete: set[int] = set()
     for section, keys in _REMOVED_KEYS.items():
@@ -312,8 +451,8 @@ def upgrade_settings_ini(path: Path) -> tuple[int, int]:
                 block.append(f'{key} = {default}')
             added += len(missing)
             insertions.append((section_end[section], block))
-    if added == 0 and removed_count == 0:
-        return 0, 0
+    if added == 0 and removed_count == 0 and changed_count == 0:
+        return 0, 0, 0
     insertions.sort(key=lambda x: -x[0])
     for idx, block in insertions:
         lines[idx:idx] = block
@@ -327,7 +466,7 @@ def upgrade_settings_ini(path: Path) -> tuple[int, int]:
             os.chmod(path, 0o600)
     except OSError:
         pass
-    return added, removed_count
+    return added, removed_count, changed_count
 
 
 # Тип диска в [disks] → потоков чтения на этом диске.
@@ -416,6 +555,79 @@ def sanitize_comment(value: str) -> str:
     return re.sub(r'\s+', ' ', re.sub(r'[\[\]\r\n\t]', ' ', value)).strip()
 
 
+# --- Время в логах ------------------------------------------------------
+
+TIME_FORMAT = '%d/%m/%Y %H:%M:%S'
+_log_tz: Any = None   # None — местное время системы
+
+
+def parse_timezone(value: str):
+    """[runtime] timezone → tzinfo или None (local).
+    local | UTC | ±ЧЧ:ММ | имя зоны (Europe/Moscow)."""
+    import datetime as _dt
+    raw = (value or '').strip()
+    if not raw or raw.lower() == 'local':
+        return None
+    if raw.upper() in ('UTC', 'GMT', 'Z'):
+        return _dt.timezone.utc
+    m = re.fullmatch(r'(?:UTC|GMT)?\s*([+-])(\d{1,2})(?::?(\d{2}))?', raw,
+                     re.IGNORECASE)
+    if m:
+        hours, minutes = int(m.group(2)), int(m.group(3) or 0)
+        if hours > 14 or minutes > 59:
+            raise ValueError(f'[runtime] timezone = {raw}: смещение вне '
+                             f'диапазона −14:00…+14:00.')
+        delta = _dt.timedelta(hours=hours, minutes=minutes)
+        return _dt.timezone(-delta if m.group(1) == '-' else delta)
+    try:
+        import zoneinfo
+    except ImportError:
+        raise ValueError(f'[runtime] timezone = {raw}: имена зон требуют '
+                         f'Python 3.9+. Укажите смещение, например +03:00.'
+                         ) from None
+    try:
+        return zoneinfo.ZoneInfo(raw)
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError):
+        import importlib.util
+        if importlib.util.find_spec('tzdata') is None:
+            raise ValueError(
+                f'[runtime] timezone = {raw}: для имён зон нужен пакет '
+                f'tzdata. Установите: python -m pip install tzdata\n'
+                f'Или укажите local либо смещение, например +03:00.'
+            ) from None
+        raise ValueError(f'[runtime] timezone = {raw}: неизвестная зона. '
+                         f'Пример: Europe/Moscow, +03:00, local.') from None
+
+
+def set_log_timezone(value: str) -> None:
+    global _log_tz
+    _log_tz = parse_timezone(value)
+
+
+def to_log_tz(ts: float):
+    import datetime as _dt
+    if _log_tz is None:
+        return _dt.datetime.fromtimestamp(ts)
+    return _dt.datetime.fromtimestamp(ts, _log_tz)
+
+
+def fmt_ts(ts: float | None = None) -> str:
+    """Время в формате логов hashd: ДД/ММ/ГГГГ чч:мм:сс."""
+    return to_log_tz(time.time() if ts is None else ts).strftime(TIME_FORMAT)
+
+
+class LogFormatter(logging.Formatter):
+    """«[ДД/ММ/ГГГГ чч:мм:сс] LEVEL сообщение» в часовом поясе
+    [runtime] timezone."""
+
+    def __init__(self, with_level: bool = True):
+        super().__init__('[%(asctime)s] %(levelname)s %(message)s'
+                         if with_level else '[%(asctime)s] %(message)s')
+
+    def formatTime(self, record, datefmt=None):
+        return to_log_tz(record.created).strftime(TIME_FORMAT)
+
+
 @dataclass
 class ClientConfig:
     id: int
@@ -424,6 +636,21 @@ class ClientConfig:
     password: str = field(repr=False, default='')
     timeout: float = 40.0
     comment: str = ''
+
+    @property
+    def address(self) -> str:
+        parsed = urllib.parse.urlsplit(self.base_url)
+        host = parsed.hostname or '?'
+        if ':' in host:
+            host = f'[{host}]'
+        port = parsed.port or (443 if parsed.scheme == 'https' else 80)
+        return f'{host}:{port}'
+
+    @property
+    def label(self) -> str:
+        """Имя клиента в логах: как в WebTLO и как он есть на самом деле,
+        например «Client Name (WebTLO ID, IP:Port)»."""
+        return f'{self.comment} (WebTLO {self.id}, {self.address})'
 
 
 @dataclass
@@ -496,6 +723,8 @@ class Config:
     max_attempts: int = DEFAULTS['max_attempts']
     api_concurrency: int = DEFAULTS['api_concurrency']
     broken_tag: str = DEFAULTS['broken_tag']
+    recheck_tag: str = DEFAULTS['recheck_tag']
+    timezone: str = DEFAULTS['timezone']
     broken_recheck_hours: float = DEFAULTS['broken_recheck_hours']
     alien_recheck_hours: float = DEFAULTS['alien_recheck_hours']
     backup_interval_minutes: float = DEFAULTS['backup_interval_minutes']
@@ -793,6 +1022,8 @@ class Config:
             api_concurrency=get_int('upload', 'api_concurrency',
                                     DEFAULTS['api_concurrency']),
             broken_tag=get('runtime', 'broken_tag', DEFAULTS['broken_tag']),
+            recheck_tag=get('runtime', 'recheck_tag', DEFAULTS['recheck_tag']),
+            timezone=get('runtime', 'timezone', DEFAULTS['timezone']),
             broken_recheck_hours=get_float('runtime', 'broken_recheck_hours',
                                            DEFAULTS['broken_recheck_hours']),
             alien_recheck_hours=get_float('runtime', 'alien_recheck_hours',
@@ -886,6 +1117,16 @@ class Config:
             raise ValueError('[runtime] alien_recheck_hours должен быть >= 0.')
         if self.backup_interval_minutes < 0:
             raise ValueError('[backup] interval_minutes должен быть >= 0.')
+        parse_timezone(self.timezone)
+        names = [n for n in (self.broken_tag, self.recheck_tag,
+                             self.verified_tag, self.redownloaded_tag,
+                             self.redownloading_tag) if n]
+        if len(set(names)) != len(names):
+            raise ValueError('[runtime] имена меток (broken_tag, recheck_tag, '
+                             'verified_tag, redownloaded_tag, '
+                             'redownloading_tag) должны различаться.')
+        if any(',' in n for n in names):
+            raise ValueError('[runtime] имя метки не может содержать запятую.')
         if self.proxy.enabled:
             if self.proxy.kind not in ('HTTP', 'SOCKS4', 'SOCKS4A',
                                         'SOCKS5', 'SOCKS5H'):

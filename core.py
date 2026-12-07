@@ -374,7 +374,7 @@ class Http:
         self.base_url, self.timeout = base_url, timeout
         self.retries = retries
         self.retry_backoff = retry_backoff
-        self.headers = {'User-Agent': 'hashd/1.7.1'}
+        self.headers = {'User-Agent': 'hashd/1.7.2'}
         if username or password:
             token = base64.b64encode(f'{username}:{password}'.encode()).decode('ascii')
             self.headers['Authorization'] = 'Basic ' + token
@@ -537,7 +537,7 @@ class KeepAliveHttp:
         self.timeout = timeout
         self.max_pool_size = max_pool_size
         self.max_idle_seconds = max_idle_seconds
-        self.headers = {'User-Agent': 'hashd/1.7', 'Connection': 'keep-alive'}
+        self.headers = {'User-Agent': 'hashd/1.7.2', 'Connection': 'keep-alive'}
         if username or password:
             token = base64.b64encode(f'{username}:{password}'.encode()).decode('ascii')
             self.headers['Authorization'] = 'Basic ' + token
@@ -707,6 +707,64 @@ class Torrent:
     save_path: str
     progress: float = 1.0
     tags: str = ''
+    state: str = ''
+    pieces_have: int | None = None
+    pieces_num: int | None = None
+
+    @property
+    def complete(self) -> bool:
+        if self.progress < PROGRESS_COMPLETE:
+            return False
+        have, total = self.pieces_have, self.pieces_num
+        return not (isinstance(have, int) and isinstance(total, int)
+                    and total > 0 and have < total)
+
+
+# Состояния qBittorrent.
+# Проверка, перенос, загрузка с диска при старте клиента: ждём, ничего
+# не делаем и ничего не удаляем, пока раздача не вернётся в обычное.
+WAIT_STATES = frozenset({
+    'checkingUP', 'checkingDL', 'checkingResumeData', 'queuedForChecking',
+    'moving', 'allocating', 'unknown', 'metaDL', 'forcedMetaDL'})
+# Ошибка / файлы не найдены.
+ERROR_STATES = frozenset({'error', 'missingFiles'})
+# Раздача качает (для счёта 5 дней перекачки без движения).
+RUNNING_DL_STATES = frozenset({'downloading', 'stalledDL', 'forcedDL'})
+# Остановлена (qBittorrent 4.x — paused*, 5.x — stopped*).
+STOPPED_PREFIXES = ('paused', 'stopped')
+
+
+def torrent_from_row(row: dict, client_id: int) -> Torrent | None:
+    """Строка torrents/info → Torrent (любое состояние). None — нет
+    корректного v1 info_hash."""
+    value = row.get('infohash_v1') or row.get('hash') or ''
+    if not isinstance(value, str) or not INFO_HASH.fullmatch(value):
+        return None
+    try:
+        progress = float(row.get('progress', 0.0))
+    except (TypeError, ValueError):
+        progress = 0.0
+    have, total = row.get('pieces_have'), row.get('pieces_num')
+    return Torrent(
+        info_hash=value.upper(),
+        client_hash=row.get('hash') or value,
+        client_id=client_id,
+        name=row.get('name') or '',
+        save_path=row.get('save_path') or '',
+        progress=progress,
+        tags=row.get('tags') or '',
+        state=str(row.get('state') or ''),
+        pieces_have=have if isinstance(have, int) else None,
+        pieces_num=total if isinstance(total, int) else None,
+    )
+
+
+def is_workable(t: Torrent, include_incomplete: bool = False) -> bool:
+    """Раздачу можно разбирать, планировать и хэшировать: не в ошибке,
+    не проверяется и не переносится; полная (или include_incomplete)."""
+    if t.state in ERROR_STATES or t.state in WAIT_STATES:
+        return False
+    return include_incomplete or t.complete
 
 
 class TorrentClient:
@@ -738,7 +796,7 @@ class TorrentClient:
                 'username': self.config.username, 'password': self.config.password,
             })
             if code not in (200, 204) or raw.strip().lower() == b'fails.':
-                raise RequestError(f'qBittorrent [{self.config.comment}]: '
+                raise RequestError(f'qBittorrent [{self.config.label}]: '
                                    f'не удалось войти (HTTP {code}).')
             self._logged_in = True
 
@@ -765,19 +823,19 @@ class TorrentClient:
         except RequestError as exc:
             log.warning('[%s] не удалось определить WebAPI версию: %s; '
                         'использую pause/resume (fallback на 404)',
-                        self.config.comment, exc)
+                        self.config.label, exc)
             return
         if code != 200:
             log.warning('[%s] GET app/webapiVersion → HTTP %d; '
                         'использую pause/resume (fallback на 404)',
-                        self.config.comment, code)
+                        self.config.label, code)
             return
         text = raw.decode('ascii', errors='replace').strip()
         m = re.match(r'v?(\d+)\.(\d+)\.(\d+)', text)
         if not m:
             log.warning('[%s] WebAPI версия: неверный формат %r; '
                         'использую pause/resume (fallback на 404)',
-                        self.config.comment, text[:50])
+                        self.config.label, text[:50])
             return
         version = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
         self._webapi_version = version
@@ -792,10 +850,10 @@ class TorrentClient:
                 log.warning('[%s] qBittorrent WebAPI %d.%d.%d < 2.11.0: '
                             'принудительно client_requests_per_second=1 '
                             '(старые версии падают при более высоком rate)',
-                            self.config.comment, *version)
+                            self.config.label, *version)
             self._rate = RateLimiter(1.0)
         log.info('[%s] qBittorrent WebAPI %d.%d.%d → эндпоинты %s',
-                 self.config.comment, *version,
+                 self.config.label, *version,
                  'stop/start (5.x+)' if self._use_new_endpoints
                  else 'pause/resume (4.x)')
 
@@ -823,7 +881,7 @@ class TorrentClient:
             snippet = raw[:200].decode('utf-8', errors='replace')
         except Exception:
             snippet = repr(raw[:200])
-        raise RequestError(f'qBittorrent [{self.config.comment}]: '
+        raise RequestError(f'qBittorrent [{self.config.label}]: '
                            f'{op} HTTP {code} от {path}: {snippet}')
 
     def _get_json(self, path: str, **options) -> Any:
@@ -835,38 +893,29 @@ class TorrentClient:
         try:
             return json.loads(raw)
         except (ValueError, UnicodeError):
-            raise RequestError(f'qBittorrent [{self.config.comment}]: '
+            raise RequestError(f'qBittorrent [{self.config.label}]: '
                                f'неверный JSON от {path}: {raw[:200]!r}') from None
 
+    def all_torrents(self) -> list[Torrent]:
+        """Все торренты клиента в любом состоянии (только чтение)."""
+        rows = self._get_json('torrents/info')
+        if not isinstance(rows, list):
+            raise RequestError(f'qBittorrent [{self.config.label}]: '
+                               f'torrents/info вернул не список.')
+        result: list[Torrent] = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            t = torrent_from_row(row, self.config.id)
+            if t is not None:
+                result.append(t)
+        return result
+
     def torrents(self, include_incomplete: bool = False) -> Iterator[Torrent]:
-        """Список торрентов (только чтение)."""
-        for row in self._get_json('torrents/info'):
-            try:
-                progress = float(row.get('progress', 0.0))
-            except (TypeError, ValueError):
-                continue
-            if progress < PROGRESS_COMPLETE and not include_incomplete:
-                continue
-            if row.get('state') in ('error', 'missingFiles', 'unknown',
-                                    'checkingUP', 'checkingDL',
-                                    'checkingResumeData'):
-                continue
-            have, total = row.get('pieces_have'), row.get('pieces_num')
-            if (isinstance(have, int) and isinstance(total, int) and total > 0
-                    and have < total and not include_incomplete):
-                continue
-            value = row.get('infohash_v1') or row.get('hash') or ''
-            if not INFO_HASH.fullmatch(value):
-                continue
-            yield Torrent(
-                info_hash=value.upper(),
-                client_hash=row['hash'],
-                client_id=self.config.id,
-                name=row.get('name') or '',
-                save_path=row.get('save_path') or '',
-                progress=progress,
-                tags=row.get('tags') or '',
-            )
+        """Торренты, с которыми можно работать (см. is_workable)."""
+        for t in self.all_torrents():
+            if is_workable(t, include_incomplete):
+                yield t
 
     def torrents_raw(self, hashes: list[str] | None = None) -> list[dict]:
         """Сырые записи torrents/info без фильтрации."""
@@ -942,7 +991,7 @@ class TorrentClient:
                                if self._webapi_version else '?')
                     log.warning('[%s] qBittorrent: работает %s, не %s '
                                 '(WebAPI %s) — кеширую выбор',
-                                self.config.comment,
+                                self.config.label,
                                 'stop/start' if use_new else 'pause/resume',
                                 'pause/resume' if use_new else 'stop/start',
                                 version)
@@ -950,7 +999,7 @@ class TorrentClient:
                 return
             if code == 404 and not tried_alt:
                 log.debug('[%s] %s → 404, пробую %s',
-                          self.config.comment, path, _path(not use_new))
+                          self.config.label, path, _path(not use_new))
                 use_new = not use_new
                 tried_alt = True
                 continue
@@ -984,12 +1033,13 @@ class TorrentClient:
             name = row.get('name')
             if not isinstance(name, str) or not name:
                 raise RequestError('qBittorrent вернул пустое имя файла.')
-            if name in result:
-                raise RequestError('qBittorrent вернул дублирующиеся имена файлов.')
             try:
                 size = int(row['size'])
             except (KeyError, TypeError, ValueError):
                 raise RequestError('qBittorrent вернул неверный размер файла.') from None
+            if name in result and result[name][0] != size:
+                raise RequestError('qBittorrent вернул дублирующиеся имена '
+                                   'файлов с разными размерами.')
             progress_raw = row.get('progress')
             is_seed = row.get('is_seed')
             if progress_raw is not None:
@@ -1001,7 +1051,30 @@ class TorrentClient:
                 complete = bool(is_seed)
             else:
                 raise RequestError('qBittorrent не сообщил о завершённости файла.')
+            if name in result:
+                # Одно имя и один размер дважды (бывает в старых торрентах):
+                # это один и тот же файл на диске.
+                complete = complete and result[name][1]
             result[name] = (size, complete)
+        return result
+
+    def wanted_files(self, torrent: Torrent) -> dict[str, tuple[int, float]]:
+        """Файлы раздачи: имя (от save_path) → (размер, скачано 0..1).
+        Пропущенные (priority 0) не входят."""
+        rows = self._get_json('torrents/files', query={'hash': torrent.client_hash})
+        result: dict[str, int] = {}
+        for row in rows:
+            name = row.get('name')
+            try:
+                size = int(row['size'])
+                priority = int(row.get('priority', 1))
+                progress = float(row.get('progress', 0.0))
+            except (KeyError, TypeError, ValueError):
+                raise RequestError('qBittorrent вернул неверный размер файла.') from None
+            if not isinstance(name, str) or not name:
+                raise RequestError('qBittorrent вернул пустое имя файла.')
+            if priority != 0:
+                result[name] = (size, progress)
         return result
 
     def torrent_bytes(self, torrent: Torrent) -> bytes:
@@ -1037,3 +1110,28 @@ class TorrentClient:
         )
         if code not in (200, 204):
             self._raise_http('removeTags', 'torrents/removeTags', code, raw)
+
+    def tag_hashes(self, hashes: list[str], tags: list[str],
+                   add: bool) -> None:
+        """addTags / removeTags сразу для многих торрентов."""
+        if not hashes or not tags:
+            return
+        self._rate.wait()
+        path = 'torrents/addTags' if add else 'torrents/removeTags'
+        code, raw, _ = self._request_with_login(
+            'POST', path,
+            form={'hashes': '|'.join(hashes), 'tags': ','.join(tags)})
+        if code not in (200, 204):
+            self._raise_http('addTags' if add else 'removeTags', path,
+                             code, raw)
+
+    def delete_tags(self, tags: list[str]) -> None:
+        """Удалить имена меток из списка меток клиента (только пустые —
+        вызывающий проверяет, что ни у одного торрента их нет)."""
+        if not tags:
+            return
+        self._rate.wait()
+        code, raw, _ = self._request_with_login(
+            'POST', 'torrents/deleteTags', form={'tags': ','.join(tags)})
+        if code not in (200, 204):
+            self._raise_http('deleteTags', 'torrents/deleteTags', code, raw)
