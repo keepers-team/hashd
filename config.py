@@ -7,10 +7,26 @@ import logging
 import os
 from pathlib import Path
 import re
+import sys
 import time
 from typing import Any
 import urllib.parse
 
+
+# Версия hashd — одна на всё: экран, hashd.log, --version и User-Agent
+# запросов в Keepers API и qB WebAPI.
+__version__ = '1.7.4'
+
+# Самый старый Python, на котором hashd работает (zoneinfo и
+# ThreadPoolExecutor.shutdown(cancel_futures=...) появились в 3.9).
+PYTHON_MIN = (3, 9)
+if sys.version_info < PYTHON_MIN:
+    print(f'Ошибка: hashd работает только с Python '
+          f'{PYTHON_MIN[0]}.{PYTHON_MIN[1]} и новее, а запущен Python '
+          f'{sys.version_info[0]}.{sys.version_info[1]}. Установите '
+          f'Python {PYTHON_MIN[0]}.{PYTHON_MIN[1]} или новее.',
+          file=sys.stderr)
+    raise SystemExit(2)
 
 log = logging.getLogger('hashd')
 
@@ -32,20 +48,19 @@ DEFAULTS = dict(
     plan_concurrency=32,
     decoding_encodings='utf-8,cp1251,koi8-r',
     client_requests_per_second=500.0,
-    client_retry_backoff='1,3,10',
     upload_batch_torrents=30,
     upload_batch_files=2000,
     upload_max_payload_kb=900,
     upload_threshold=1000,
     upload_backoff_seconds='15,30,45,60',
     max_attempts=5,
-    api_concurrency=1,
     broken_tag='!broken!',
     recheck_tag='Recheck',
     broken_recheck_hours=24.0,
     alien_recheck_hours=72.0,
     backup_interval_minutes=1440.0,
     redownload_broken=False,
+    redownload_stall_days=5,
     redownload_immediately=False,
     verified_tag_enabled=True,
     verified_tag='Verified',
@@ -55,6 +70,20 @@ DEFAULTS = dict(
     redownloading_tag='Recheck + Redownload',
     timezone='local',
 )
+
+
+def _split_str(value: str) -> tuple[str, ...]:
+    return tuple(x.strip() for x in value.split(',') if x.strip())
+
+
+def _split_float(value: str) -> tuple[float, ...]:
+    return tuple(float(x) for x in _split_str(value))
+
+
+# Списки по умолчанию — из DEFAULTS, в одном месте: ими пользуются и
+# Config, и чтение settings.ini (пустое значение = по умолчанию).
+DEFAULT_ENCODINGS = _split_str(DEFAULTS['decoding_encodings'])
+DEFAULT_BACKOFF_SECONDS = _split_float(DEFAULTS['upload_backoff_seconds'])
 
 # Метки v1.7.1 и раньше (имена по умолчанию). Раздачи с этими метками
 # получают новые имена, старые имена удаляются из списка меток клиента
@@ -67,190 +96,228 @@ OLD_REDOWNLOADING_PART = 'redownloading'
 _UPGRADEABLE: dict[str, list[tuple[str, str, list[str]]]] = {
     'proxy': [
         ('remote_dns', 'true', [
-            '; Отправлять DNS-запросы через прокси (только для SOCKS).',
-            '; true  — remote DNS: хост резолвится на прокси-сервере.',
-            '; false — локальный DNS: используется системный резолвер.',
-            '; Для HTTP-прокси игнорируется (DNS всегда локальный).',
-            '; Для SOCKS4A/SOCKS5H всегда true.',
-            '; Для SOCKS4 всегда false (тип не поддерживает hostname).',
+            '; Где узнавать IP-адрес Keepers API по имени сервера (Для SOCKS5).',
+            '; true  — На прокси-сервере.',
+            '; false — На этом компьютере.',
+            '; HTTP и SOCKS4 — Всегда на этом компьютере, SOCKS4A и SOCKS5H —',
+            '; Всегда на прокси-сервере: Для них опция не действует.',
         ]),
     ],
     'hash': [
         ('mib_per_second_per_disk', '0', [
-            '; Лимит скорости чтения на каждый поток чтения, МБ/с.',
-            '; Диск с N потоками (readers_per_disk, [disks]) читает до N×.',
-            '; 0 — без лимита.',
+            '; Предел скорости чтения одной раздачи, МиБ/с (Не всего диска): Если',
+            '; с диска одновременно читаются 3 раздачи (readers_per_disk, [disks]),',
+            '; диск читает до 3× этого значения. 0 — Без предела.',
         ]),
         ('hash_buffer_mib', '8', [
-            '; Размер буфера чтения, МБ. 8 — оптимум для HDD и NVMe.',
+            '; Сколько читать с диска за один раз, МиБ. 8 — Лучше всего и для',
+            '; HDD, и для NVMe.',
         ]),
         ('readers_per_disk', '1', [
-            '; Сколько торрентов хэшировать параллельно на один диск.',
+            '; Сколько раздач одновременно читать с одного диска (Для дисков,',
+            '; которых нет в [disks]). 1 — Обычный диск, 3 — RAID.',
         ]),
         ('disk_feed_batch', '20', [
-            '; Размер батча торрентов при потоковой выборке из queue.',
+            '; Сколько раздач за раз брать из очереди проверки для одного диска.',
+            '; Обычно менять не нужно.',
         ]),
         ('disk_queue_buffer', '40', [
-            '; Размер очереди TorrentTask на диск.',
+            '; Сколько раздач держать наготове в очереди каждого диска.',
+            '; Обычно менять не нужно.',
         ]),
         ('concurrent_disks', '0', [
-            '; Сколько дисков задействовать одновременно.',
+            '; Сколько дисков читать одновременно. 0 — Все сразу.',
         ]),
         ('hash_partial_torrents', 'false', [
-            '; Хэшировать недокачанные торренты (только полные файлы).',
+            '; Считать хэши и у недокачанных раздач: Только у файлов, скачанных',
+            '; целиком. Полной проверки hashd у таких раздач нет.',
         ]),
         ('recheck_suspicious', 'true', [
-            '; Проблемную раздачу отправлять на перепроверку в qBittorrent.',
-            '; true  — qBittorrent пересчитывает куски; 100% — hashd',
-            ';         проверяет раздачу и шлёт SHA256 в Keepers API;',
-            ';         меньше 100% — перекачка (redownload_broken) или',
-            ';         только метка broken_tag.',
-            '; false — проблемная раздача сразу получает только broken_tag.',
+            '; Проблемную раздачу сначала отправлять на перепроверку в qBittorrent.',
+            '; true  — 100% после перепроверки: hashd считает хэши файлов и',
+            ';         отправляет их в Keepers API. Меньше 100%: Перекачка (Если',
+            ';         redownload_broken = true) или только метка broken_tag.',
+            '; false — Без перепроверки: Раздача сразу получает broken_tag. Битые',
+            ';         куски, найденные полной проверкой hashd, при',
+            ';         redownload_broken = true сразу идут на перекачку.',
         ]),
-        ('decoding_encodings', 'utf-8,cp1251,koi8-r', [
-            '; Порядок кодировок при разборе .torrent.',
+        ('decoding_encodings', DEFAULTS['decoding_encodings'], [
+            '; В каких кодировках читать имена файлов в .torrent, по порядку: Не',
+            '; подошла одна — Пробуется следующая.',
         ]),
     ],
     'upload': [
         ('batch_torrents', '30', [
-            '; Лимиты API: 100 торрентов и 10000 файлов на запрос.',
+            '; Сколько раздач (batch_torrents) и файлов (batch_files) отправлять',
+            '; в Keepers API одним запросом. Keepers API принимает не больше',
+            '; 100 раздач и 10 000 файлов за запрос.',
         ]),
         ('batch_files', '2000', []),
         ('max_payload_kb', '900', [
-            '; Максимальный размер JSON payload, КБ.',
+            '; Наибольший размер одного запроса в Keepers API, КиБ. Если Keepers',
+            '; API ответит, что запрос слишком большой, hashd сам уменьшит запросы.',
         ]),
         ('threshold', '1000', [
-            '; Порог запуска отправки.',
+            '; Сколько хэшей (Один на файл) накопить, прежде чем отправить их',
+            '; в Keepers API. В конце прохода отправляются все, сколько бы ни было.',
         ]),
-        ('backoff_seconds', '15,30,45,60', [
-            '; Задержки между повторами при сбое, секунды.',
+        ('backoff_seconds', DEFAULTS['upload_backoff_seconds'], [
+            '; Пауза перед повтором, если Keepers API не ответил, секунды (Каждая',
+            '; не меньше 1). Первый повтор ждёт первое число, второй — Второе и',
+            '; так далее, все следующие ждут последнее. Пусто — 15,30,45,60.',
         ]),
-        ('max_attempts', '5', [
-            '; Попыток хэширования на файл до пропуска.',
-        ]),
-        ('api_concurrency', '1', []),
     ],
     'runtime': [
         ('rescan_minutes', '60', [
-            '; Интервал между полными проходами, минуты.',
+            '; Пауза между проходами, минуты: Следующий проход начинается через',
+            '; столько минут после конца предыдущего.',
         ]),
         ('tags_reconcile_minutes', '2', [
-            '; Как часто в фоне проверять и обновлять метки в qBittorrent',
-            '; и проверять статус перекачки, минуты. 0 — отключить.',
+            '; Как часто сверять метки в qBittorrent и следить за перепроверками',
+            '; и перекачками, минуты. 0 — Только во время прохода.',
         ]),
         ('parse_concurrency', '0', [
-            '; Сколько торрентов парсить одновременно. 0 — auto (=32).',
+            '; Сколько .torrent разбирать одновременно. 0 — Автоматически (32).',
         ]),
         ('plan_concurrency', '32', [
-            '; Сколько торрентов планировать одновременно.',
+            '; Сколько раздач одновременно сопоставлять с файлами на диске перед',
+            '; проверкой. 0 — Автоматически (16).',
+        ]),
+        ('max_attempts', '5', [
+            '; Сколько раз пробовать прочитать файл, если чтение не удалось,',
+            '; прежде чем пропустить его.',
         ]),
         ('client_requests_per_second', '500', [
-            '; Максимальное число запросов к API клиента в секунду.',
-            '; ВНИМАНИЕ: для старых qBittorrent (< 5.0) принудительно',
-            '; ставится 1, иначе клиент падает.',
-        ]),
-        ('client_retry_backoff', '1,3,10', [
-            '; Задержки между повторами при сетевых сбоях клиента.',
+            '; Сколько запросов в секунду отправлять в qB WebAPI каждого клиента.',
+            '; 0 — Без предела. Для qBittorrent 4.x hashd всегда ставит 1: На',
+            '; большей скорости такие клиенты падают.',
         ]),
         ('broken_tag', '!broken!', [
-            '; Метка проблемной раздачи: файлы не найдены или короче, битые',
-            '; куски, ошибка в qBittorrent. Стоит, пока раздача не станет',
-            '; Verified.',
+            '; Метка проблемной раздачи: Файлы не найдены или не того размера,',
+            '; битые куски, ошибка в qBittorrent. Снимается, когда раздача',
+            '; проверена и Keepers API принял все её хэши. Пусто — !broken!.',
         ]),
         ('recheck_tag', 'Recheck', [
-            '; Раздача ждёт перепроверки или перепроверяется (qBittorrent',
-            '; или самим hashd). Пусто — не ставить.',
+            '; Метка раздачи, которая ждёт проверки или проверяется: Перепроверки',
+            '; в qBittorrent или полной проверки hashd. Пусто — Не ставить.',
         ]),
         ('broken_recheck_hours', '24', [
-            '; Через сколько часов снова пробовать проблемную раздачу.',
-            '; Раздача, которую уже перепроверяли и перекачивали, пробуется',
-            '; снова, когда в ней что-то изменилось (или раз в 7 дней).',
+            '; Через сколько часов снова проверять проблемную раздачу (Полная',
+            '; проверка hashd). Если hashd уже сделал всё, что мог (Перепроверка,',
+            '; перекачка), — Только когда раздача в qBittorrent изменится или раз',
+            '; в 7 дней.',
         ]),
         ('alien_recheck_hours', '72', [
-            '; Через сколько часов перепроверять alien торренты.',
+            '; Раздачи не с rutracker hashd пропускает (Список в alien.log). Через',
+            '; сколько часов разбирать их .torrent снова. 0 — Не разбирать снова.',
         ]),
         ('redownload_broken', 'false', [
-            '; Перекачивать раздачу, если перепроверка нашла битые куски.',
-            '; false — раздача остаётся с меткой broken_tag.',
-            '; true  — qBittorrent докачивает битые куски (один раз на',
-            ';         раздачу). После 100% hashd проверяет раздачу заново.',
-            '; Перекачка, которая 5 дней работы стоит на месте, считается',
-            '; неудачной: остаётся только broken_tag.',
+            '; Перекачивать раздачу, если перепроверка или полная проверка hashd',
+            '; нашла битые куски.',
+            '; false — Раздача остаётся с меткой broken_tag.',
+            '; true  — qBittorrent перекачивает битые куски (Один раз на раздачу).',
+            ';         После 100% hashd проверяет раздачу заново.',
+            '; Сколько ждать перекачку без движения, задаёт redownload_stall_days.',
+        ]),
+        ('redownload_stall_days', str(DEFAULTS['redownload_stall_days']), [
+            '; Сколько дней перекачка может стоять без движения, прежде чем hashd',
+            '; перестанет её ждать: Остаётся только broken_tag. Считается только',
+            '; время, пока раздача запущена. Любое движение начинает счёт заново,',
+            '; и hashd снова ждёт. Целое число дней от 1 или -1 — Без срока.',
+            '; Если срок увеличить, перекачки, которые стоят меньше нового срока,',
+            '; снова ждут.',
         ]),
         ('redownload_immediately', 'false', [
-            '; Запускать force recheck + redownload сразу',
-            '; (не дожидаясь конца хэш-прохода). Не блокирует хэширование.',
-            '; Результат ловится через tags_reconcile_minutes.',
-            '; Если false — recheck делается в конце прохода.',
+            '; Отправлять проблемную раздачу на перепроверку и перекачку сразу, а',
+            '; не в конце прохода. Проверка файлов hashd при этом не ждёт. Итог',
+            '; перепроверки hashd узнаёт раз в tags_reconcile_minutes. Работает',
+            '; только при redownload_broken = true.',
+            '; false — Перепроверки идут в конце прохода.',
         ]),
         ('verified_tag_enabled', 'true', [
-            '; Ставить метку verified_tag раздачам, которые прошли полную',
-            '; проверку hashd, и все их хэши приняты Keepers API.',
-            '; Метка держится всегда: снятая вручную или пропавшая при',
-            '; переносе раздачи возвращается при сверке меток.',
+            '; Ставить метку verified_tag раздачам, которые прошли полную проверку',
+            '; hashd или перепроверку в qBittorrent и все хэши которых принял',
+            '; Keepers API. Снятая вручную или пропавшая при переносе раздачи',
+            '; метка возвращается сама.',
         ]),
         ('verified_tag', 'Verified', [
             '; Имя метки для проверенных раздач.',
         ]),
         ('redownloaded_tag_enabled', 'true', [
-            '; Ставить метку redownloaded_tag (вместе с broken_tag), когда',
-            '; перекачка дошла до 100%: раздача ждёт полной проверки hashd',
-            '; и приёма хэшей Keepers API. Потом метки снимаются, ставится',
-            '; verified_tag. Нужно redownload_broken = true.',
+            '; Ставить метку redownloaded_tag (Вместе с broken_tag), когда перекачка',
+            '; дошла до 100%: Раздача ждёт полной проверки hashd и приёма хэшей',
+            '; Keepers API. Потом обе метки снимаются и ставится verified_tag.',
+            '; Действует только при redownload_broken = true.',
         ]),
         ('redownloaded_tag', 'Redownloaded', [
             '; Имя метки для перекачанных раздач, ждущих проверки.',
         ]),
         ('redownloading_tag_enabled', 'true', [
-            '; Ставить метку redownloading_tag (вместо recheck_tag), пока',
-            '; раздача перекачивается. Нужно redownload_broken = true.',
+            '; Ставить метку redownloading_tag, пока раздача перекачивается',
+            '; (Вместе с broken_tag, вместо recheck_tag). Действует только при',
+            '; redownload_broken = true.',
         ]),
         ('redownloading_tag', 'Recheck + Redownload', [
             '; Имя метки для перекачиваемых раздач.',
         ]),
         ('log_level', 'info', [
-            '; debug | info | warning | error',
+            '; Подробность лога: debug — Всё · info — Обычная · warning — Только',
+            '; предупреждения и ошибки · error — Только ошибки.',
         ]),
         ('log_max_mb', '50', [
-            '; Размер hashd.log, МБ. Больше — файл переименовывается в',
-            '; hashd.log.1 (прежняя копия удаляется) и пишется заново.',
-            '; 0 — без ограничения.',
+            '; Наибольший размер hashd.log, МиБ. Когда он больше, файл',
+            '; переименовывается в hashd.log.1 (Прежний hashd.log.1 удаляется),',
+            '; и лог начинается заново. 0 — Без предела.',
         ]),
         ('timezone', 'local', [
-            '; Часовой пояс времени в логах и на экране.',
-            '; local — как в системе (с летним/зимним временем);',
-            '; смещение: +03:00, -05:30, UTC;',
-            '; имя зоны: Europe/Moscow (на Windows нужен пакет tzdata:',
+            '; Часовой пояс для времени в логах и на экране.',
+            '; local — Как в системе (С переходом на летнее время).',
+            '; Смещение — Например +03:00, -05:30 или UTC.',
+            '; Имя пояса — Например Europe/Moscow (На Windows нужен пакет tzdata:',
             '; python -m pip install tzdata).',
         ]),
         ('once', 'false', [
-            '; true — один проход и выход.',
+            '; true — Сделать один проход и выйти (Для запуска по расписанию).',
         ]),
         ('dry_run', 'false', [
-            '; true — хэшировать локально, но не отправлять на API.',
+            '; true — Проверять раздачи и считать хэши, но не отправлять их',
+            '; в Keepers API.',
         ]),
         ('state_dir', '', [
-            '; Каталог state.sqlite. Пусто — <папка settings.ini>/hashd-state',
+            '; Папка базы hashd (state.sqlite).',
+            '; Пусто — <папка settings.ini>/hashd-state.',
         ]),
     ],
     'backup': [
         ('interval_minutes', '1440', [
-            '; Интервал бэкапа state.sqlite, минуты. 0 — отключить.',
-            '; Бэкап делается, только если база изменилась с прошлого.',
+            '; Как часто сохранять копию базы (state.sqlite), минуты. 0 — Не',
+            '; сохранять. Копия делается, только если база изменилась после',
+            '; прошлой копии.',
         ]),
         ('dir', '', [
-            '; Каталог для файла бэкапа (state-backup.sqlite).',
+            '; Папка для копии базы (state-backup.sqlite). Пусто — Папка backups',
+            '; рядом с state.sqlite.',
         ]),
     ],
 }
 
+# Опции, которых больше нет: при запуске они уходят из settings.ini.
 _REMOVED_KEYS: dict[str, list[str]] = {
-    'runtime': ['pending_threshold'],
+    'runtime': ['pending_threshold', 'client_retry_backoff'],
+    'upload': ['api_concurrency'],
 }
 
-# Переход на v1.7.2 делается один раз: в тот запуск, когда в settings.ini
-# ещё нет [runtime] timezone (её добавляет v1.7.2). Значения, равные
-# прежним умолчаниям, получают новые; выбранные пользователем остаются.
+# Опции, сменившие секцию: (откуда, куда, имя). Значение пользователя
+# переносится вместе с опцией (один раз — потом в старой секции её нет).
+_MOVED_KEYS: tuple[tuple[str, str, str], ...] = (
+    ('upload', 'runtime', 'max_attempts'),
+)
+
+# Переход на v1.7.2 делается один раз: settings.ini ещё без [runtime]
+# timezone (её добавляет v1.7.2), и база hashd не отмечена как прошедшая
+# этот шаг (своя отметка в базе, см. hashd.SETTINGS_V172_KEY: удалённая
+# вручную строка timezone шаг не повторяет). Значения, равные прежним
+# умолчаниям, получают новые; выбранные пользователем остаются.
 _V172_MARKER = ('runtime', 'timezone')
 _VALUE_UPGRADES: dict[tuple[str, str], dict[str, str]] = {
     ('runtime', 'verified_tag'): {'verified': 'Verified'},
@@ -291,13 +358,59 @@ def _upgrade_values_v172(lines: list[str], section_re, key_re) -> int:
     return changed
 
 
-# Шапка settings.ini: прежние тексты второй строки → текущий.
-SETTINGS_HEADER = ('; Настройки hashd. Клиенты ([client-N]) следуют за '
-                   'config.ini WebTLO,')
-SETTINGS_HEADER_2 = ('; если он лежит рядом; остальное — ваши значения, '
-                     'hashd их не меняет.')
-_OLD_HEADERS = ('; Настройки hashd. Редактируйте только этот файл; '
-                'config.ini не перечитывается.',)
+# Шапка settings.ini и пояснения к примерам в конце файла.
+SETTINGS_HEADER = (
+    '; Настройки hashd. Клиентов ([client-N]) hashd каждый проход берёт',
+    '; из config.ini WebTLO, если он лежит рядом с hashd.py. Остальные',
+    '; значения ваши: hashd их не меняет, только дописывает новые опции.',
+)
+SETTINGS_PASSWORDS = ('; Пароли хранятся открытым текстом: Закройте доступ '
+                      'к файлу для других.')
+SETTINGS_PATH_MAP = (
+    '; Замена путей: Если qBittorrent видит папки по другому пути, чем hashd',
+    '; (Например, клиент в Docker или на другом компьютере), remote — Путь',
+    '; в qBittorrent, local — Тот же путь для hashd.',
+)
+SETTINGS_DISKS = (
+    '; Сколько раздач одновременно читать с диска: single — 1 (Обычный',
+    '; диск), raid — 3 (RAID-массив) или число. Слева на Windows — Буква',
+    '; диска, на Linux — Любая папка на этом диске. Для дисков, которых',
+    '; здесь нет, берётся readers_per_disk. Секцию заполняет мастер',
+    '; настройки (python hashd.py --setup).',
+)
+SETTINGS_ROOT = (
+    '; Папка загрузок клиента для hashd: Заменяет save_path всех раздач',
+    '; этого клиента. Нужна, если qBittorrent не сообщает save_path.',
+)
+# Прежние тексты шапки и пояснений (строки подряд, как их писали прежние
+# версии) → текущие: при каждом запуске в settings.ini они заменяются.
+_OLD_HEADERS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    # v1.7.3
+    (('; Настройки hashd. Клиенты ([client-N]) следуют за config.ini WebTLO,',
+      '; если он лежит рядом; остальное — ваши значения, hashd их не меняет.'),
+     SETTINGS_HEADER),
+    # v1.7.2 и раньше
+    (('; Настройки hashd. Редактируйте только этот файл; '
+      'config.ini не перечитывается.',),
+     SETTINGS_HEADER),
+    # v1.7.3 и раньше
+    (('; Пароли хранятся в открытом виде — ограничьте права на файл.',),
+     (SETTINGS_PASSWORDS,)),
+    (('; Маппинг путей: если клиент сообщает путь, которого нет локально.',),
+     SETTINGS_PATH_MAP),
+    (('; Тип дисков: single — 1 поток чтения, raid — 3 потока,',
+      '; или число потоков. Windows — буква диска, Linux — любая папка',
+      '; на этом диске. Диски без строки читаются с readers_per_disk.',
+      '; Заполняется мастером настройки (hashd --setup).'),
+     SETTINGS_DISKS),
+    (('; Переопределение корня загрузок для клиентов без save_path.',),
+     SETTINGS_ROOT),
+    # [disks], записанная мастером настройки v1.7.2 / v1.7.3
+    (('; Тип дисков: single — 1 поток чтения, raid — 3 потока, или число.',
+      '; Windows — буква диска, Linux — любая папка на этом диске.',
+      '; Диски без строки читаются с readers_per_disk. Мастер: hashd --setup.'),
+     SETTINGS_DISKS),
+)
 
 
 def _refresh_comments(lines: list[str], section_re, key_re) -> int:
@@ -324,11 +437,13 @@ def _refresh_comments(lines: list[str], section_re, key_re) -> int:
             blocks.append((start, i, list(want)))
     for start, end, block in sorted(blocks, reverse=True):
         lines[start:end] = block
-    for i, line in enumerate(lines[:4]):
-        if line.rstrip() in _OLD_HEADERS:
-            lines[i:i + 1] = [SETTINGS_HEADER, SETTINGS_HEADER_2]
-            blocks.append((i, i, []))
-            break
+    for old, new in _OLD_HEADERS:
+        n = len(old)
+        for i in range(len(lines) - n + 1):
+            if tuple(ln.rstrip() for ln in lines[i:i + n]) == old:
+                lines[i:i + n] = list(new)
+                blocks.append((i, i, []))
+                break
     return len(blocks)
 
 
@@ -345,18 +460,32 @@ def _find_comment_block_start(lines: list[str], key_idx: int) -> int:
     return 0
 
 
-def upgrade_settings_ini(path: Path) -> tuple[int, int, int, int]:
+@dataclass
+class SettingsUpgrade:
+    """Что изменилось в settings.ini при запуске."""
+    added: int = 0
+    removed: int = 0
+    changed: int = 0
+    comments: int = 0
+    # Перенесённые опции: (откуда, куда, имя, значение).
+    moved: list[tuple[str, str, str, str]] = field(default_factory=list)
+
+
+def upgrade_settings_ini(path: Path, v172_done: bool = False
+                         ) -> SettingsUpgrade:
     """Каждый запуск: дополнить settings.ini недостающими опциями, удалить
-    устаревшие, обновить комментарии (значения пользователя остаются).
-    При переходе на v1.7.2 — новые значения по умолчанию (см.
-    _upgrade_values_v172). Возвращает (добавлено, удалено, изменено
-    значений, обновлено комментариев)."""
+    устаревшие, перенести опции, сменившие секцию (со значением
+    пользователя), обновить комментарии (значения пользователя остаются).
+    При переходе на v1.7.2 (нет [runtime] timezone и v172_done = False) —
+    новые значения по умолчанию (см. _upgrade_values_v172)."""
+    result = SettingsUpgrade()
     if not path.exists():
-        return 0, 0, 0, 0
+        return result
     text = path.read_text(encoding='utf-8')
     lines = text.split('\n')
     section_re = re.compile(r'^\s*\[([^\]\s]+)\]\s*(?:[;#].*)?$')
     key_re = re.compile(r'^\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*=')
+    value_re = re.compile(r'^\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*(.*?)\s*$')
 
     def _scan_sections(buf: list[str]) -> tuple[dict[str, set[str]], dict[str, int]]:
         secs: dict[str, set[str]] = {}
@@ -379,45 +508,63 @@ def upgrade_settings_ini(path: Path) -> tuple[int, int, int, int]:
         return secs, ends
 
     sections, section_end = _scan_sections(lines)
-    changed_count = 0
     marker_sec, marker_key = _V172_MARKER
-    if marker_key not in sections.get(marker_sec, set()):
-        changed_count = _upgrade_values_v172(lines, section_re, key_re)
+    if not v172_done and marker_key not in sections.get(marker_sec, set()):
+        result.changed = _upgrade_values_v172(lines, section_re, key_re)
         sections, section_end = _scan_sections(lines)
-    removed_count = 0
+
+    # Устаревшие опции уходят; перенесённые уходят из прежней секции, их
+    # значение остаётся для новой.
+    drop: dict[str, set[str]] = {sec: set(keys)
+                                 for sec, keys in _REMOVED_KEYS.items()}
+    moving: dict[tuple[str, str], str] = {}
+    for old_sec, new_sec, key in _MOVED_KEYS:
+        drop.setdefault(old_sec, set()).add(key)
+        moving[(old_sec, key)] = new_sec
+    carried: dict[tuple[str, str], str] = {}
     lines_to_delete: set[int] = set()
-    for section, keys in _REMOVED_KEYS.items():
-        if section not in sections:
+    cur_sec: str | None = None
+    for i, line in enumerate(lines):
+        m = section_re.match(line)
+        if m:
+            cur_sec = m.group(1)
             continue
-        cur_sec: str | None = None
-        for i, line in enumerate(lines):
-            m = section_re.match(line)
-            if m:
-                cur_sec = m.group(1)
-                continue
-            if cur_sec != section:
-                continue
-            km = key_re.match(line)
-            if km and km.group(1).lower() in keys:
-                start = _find_comment_block_start(lines, i)
-                for j in range(start, i + 1):
-                    lines_to_delete.add(j)
-                removed_count += 1
+        km = key_re.match(line)
+        if not km or cur_sec not in drop:
+            continue
+        key = km.group(1).lower()
+        if key not in drop[cur_sec]:
+            continue
+        start = _find_comment_block_start(lines, i)
+        lines_to_delete.update(range(start, i + 1))
+        new_sec = moving.get((cur_sec, key))
+        if new_sec is None or key in sections.get(new_sec, set()):
+            # Устаревшая — или уже есть в новой секции (Её значение главное).
+            result.removed += 1
+            continue
+        vm = value_re.match(line)
+        value = vm.group(1) if vm else ''
+        carried[(new_sec, key)] = value
+        result.moved.append((cur_sec, new_sec, key, ini_value(value)))
     if lines_to_delete:
         lines = [ln for i, ln in enumerate(lines) if i not in lines_to_delete]
         sections, section_end = _scan_sections(lines)
 
+    def entry_lines(section: str, key: str, default: str,
+                    comments: list[str]) -> list[str]:
+        value = carried.get((section, key), default)
+        return [*comments, f'{key} = {value}']
+
     insertions: list[tuple[int, list[str]]] = []
     appended: list[str] = []
-    added = 0
     for section, entries in _UPGRADEABLE.items():
         if section not in sections:
             block = ['', f'[{section}]']
             for key, default, comments in entries:
-                block.extend(comments)
-                block.append(f'{key} = {default}')
+                block.extend(entry_lines(section, key, default, comments))
             appended.extend(block)
-            added += len(entries)
+            result.added += sum(1 for k, _d, _c in entries
+                                if (section, k) not in carried)
         else:
             existing = sections[section]
             missing = [(k, d, c) for k, d, c in entries
@@ -426,20 +573,20 @@ def upgrade_settings_ini(path: Path) -> tuple[int, int, int, int]:
                 continue
             block: list[str] = []
             for key, default, comments in missing:
-                block.extend(comments)
-                block.append(f'{key} = {default}')
-            added += len(missing)
+                block.extend(entry_lines(section, key, default, comments))
+            result.added += sum(1 for k, _d, _c in missing
+                                if (section, k) not in carried)
             insertions.append((section_end[section], block))
     insertions.sort(key=lambda x: -x[0])
     for idx, block in insertions:
         lines[idx:idx] = block
     if appended:
         lines.extend(appended)
-    comments = _refresh_comments(lines, section_re, key_re)
-    if not (added or removed_count or changed_count or comments):
-        return 0, 0, 0, 0
-    _write_settings_text(path, '\n'.join(lines))
-    return added, removed_count, changed_count, comments
+    result.comments = _refresh_comments(lines, section_re, key_re)
+    if (result.added or result.removed or result.changed or result.comments
+            or result.moved):
+        _write_settings_text(path, '\n'.join(lines))
+    return result
 
 
 def _write_settings_text(path: Path, text: str) -> None:
@@ -465,10 +612,10 @@ def parse_disk_kind(value: str) -> int:
     try:
         n = int(raw)
     except ValueError:
-        raise ValueError(f'[disks] {value!r}: ожидалось single, raid '
-                         f'или число потоков.') from None
+        raise ValueError(f'[disks] {value!r}: Нужно single, raid или число '
+                         f'раздач (От 1).') from None
     if n < 1:
-        raise ValueError(f'[disks] {value!r}: число потоков должно быть >= 1.')
+        raise ValueError(f'[disks] {value!r}: Число должно быть не меньше 1.')
     return n
 
 
@@ -559,28 +706,23 @@ def parse_timezone(value: str):
     if m:
         hours, minutes = int(m.group(2)), int(m.group(3) or 0)
         if hours > 14 or minutes > 59:
-            raise ValueError(f'[runtime] timezone = {raw}: смещение вне '
-                             f'диапазона −14:00…+14:00.')
+            raise ValueError(f'[runtime] timezone = {raw}: Смещение должно '
+                             f'быть от −14:00 до +14:00.')
         delta = _dt.timedelta(hours=hours, minutes=minutes)
         return _dt.timezone(-delta if m.group(1) == '-' else delta)
-    try:
-        import zoneinfo
-    except ImportError:
-        raise ValueError(f'[runtime] timezone = {raw}: имена зон требуют '
-                         f'Python 3.9+. Укажите смещение, например +03:00.'
-                         ) from None
+    import zoneinfo
     try:
         return zoneinfo.ZoneInfo(raw)
     except (zoneinfo.ZoneInfoNotFoundError, ValueError):
         import importlib.util
         if importlib.util.find_spec('tzdata') is None:
             raise ValueError(
-                f'[runtime] timezone = {raw}: для имён зон нужен пакет '
+                f'[runtime] timezone = {raw}: Для имён поясов нужен пакет '
                 f'tzdata. Установите: python -m pip install tzdata\n'
                 f'Или укажите local либо смещение, например +03:00.'
             ) from None
-        raise ValueError(f'[runtime] timezone = {raw}: неизвестная зона. '
-                         f'Пример: Europe/Moscow, +03:00, local.') from None
+        raise ValueError(f'[runtime] timezone = {raw}: Неизвестный пояс. '
+                         f'Например: Europe/Moscow, +03:00, local.') from None
 
 
 def set_log_timezone(value: str) -> None:
@@ -637,21 +779,23 @@ class ClientConfig:
         return f'{self.comment} (WebTLO {self.id}, {self.address})'
 
 
-def webtlo_clients(parser: configparser.ConfigParser,
-                   warn: bool = False) -> list[ClientConfig]:
+def webtlo_clients(parser: configparser.ConfigParser, warn: bool = False,
+                   skipped: list[tuple[str, str]] | None = None
+                   ) -> list[ClientConfig]:
     """Клиенты qBittorrent из config.ini WebTLO так, как их видит WebTLO:
     секции torrent-client-1 … torrent-client-<[other] qt> (секции дальше
     qt WebTLO оставляет от удалённых клиентов). Номер клиента — ключ id
     секции (WebTLO нумерует секции заново при удалении клиента, id
     остаётся); нет id — номер секции. Исключённые в WebTLO (exclude) тоже:
-    hashd проверяет и их раздачи."""
+    hashd проверяет и их раздачи. skipped — сюда пропущенные клиенты:
+    (имя, причина)."""
     def get(section: str, key: str, default: str = '') -> str:
         return ini_value(parser.get(section, key, fallback=default))
 
     try:
         qt = int(get('other', 'qt', '0') or 0)
     except ValueError:
-        raise ValueError('config.ini: [other] qt должен быть целым.') from None
+        raise ValueError('config.ini: В [other] qt должно быть целое число.') from None
     clients: list[ClientConfig] = []
     for index in range(1, qt + 1):
         section = f'torrent-client-{index}'
@@ -659,24 +803,27 @@ def webtlo_clients(parser: configparser.ConfigParser,
             continue
         kind = get(section, 'client', 'utorrent').lower()
         if kind != 'qbittorrent':
+            if skipped is not None:
+                skipped.append((get(section, 'comment') or f'Клиент {index}',
+                                'Не qBittorrent'))
             if warn:
-                log.warning('Пропуск клиента %s (секция %s): поддерживается '
-                            'только qBittorrent.', kind, section)
+                log.warning('Клиент %s (Секция %s) пропущен: hashd работает '
+                            'только с qBittorrent.', kind, section)
             continue
         raw_id = get(section, 'id').strip()
         cid = int(raw_id) if raw_id.isdigit() and int(raw_id) > 0 else index
         hostname = get(section, 'hostname').strip()
         if not hostname or any(ch in hostname for ch in '/@?#'):
-            raise ValueError(f'{section}: hostname должен быть именем или IP.')
+            raise ValueError(f'{section}: В hostname нужно имя или IP-адрес.')
         if ':' in hostname and not hostname.startswith('['):
             hostname = '[' + hostname + ']'
         secure = enabled(get(section, 'ssl', '0'))
         try:
             port = int(get(section, 'port', '0') or 0) or (443 if secure else 80)
         except ValueError:
-            raise ValueError(f'{section}: port должен быть целым.') from None
+            raise ValueError(f'{section}: В port нужно целое число.') from None
         if not 1 <= port <= 65535:
-            raise ValueError(f'{section}: неверный порт.')
+            raise ValueError(f'{section}: Порт должен быть от 1 до 65535.')
         try:
             timeout = float(get(section, 'request_timeout', '40'))
         except ValueError:
@@ -847,15 +994,6 @@ class ProxyConfig:
                     username=self.login, password=self.password,
                     remote_dns=self.remote_dns)
 
-    def describe_dns(self) -> str:
-        if self.kind == 'HTTP':
-            return 'локальный (HTTP-прокси не умеет remote DNS)'
-        if self.kind in ('SOCKS4A', 'SOCKS5H'):
-            return 'через прокси (SOCKS4A/SOCKS5H)'
-        if self.kind == 'SOCKS4':
-            return 'локальный (SOCKS4 не поддерживает hostname)'
-        return 'через прокси' if self.remote_dns else 'локальный'
-
 
 @dataclass
 class PathMap:
@@ -888,18 +1026,16 @@ class Config:
     tags_reconcile_minutes: float = DEFAULTS['tags_reconcile_minutes']
     parse_concurrency: int = DEFAULTS['parse_concurrency']
     plan_concurrency: int = DEFAULTS['plan_concurrency']
-    decoding_encodings: tuple[str, ...] = ('utf-8', 'cp1251', 'koi8-r')
+    decoding_encodings: tuple[str, ...] = DEFAULT_ENCODINGS
     client_requests_per_second: float = DEFAULTS['client_requests_per_second']
-    client_retry_backoff: tuple[float, ...] = (1.0, 3.0, 10.0)
     log_level: str = DEFAULTS['log_level']
     log_max_mb: float = DEFAULTS['log_max_mb']
     upload_batch_torrents: int = DEFAULTS['upload_batch_torrents']
     upload_batch_files: int = DEFAULTS['upload_batch_files']
     upload_max_payload_kb: int = DEFAULTS['upload_max_payload_kb']
     upload_threshold: int = DEFAULTS['upload_threshold']
-    upload_backoff_seconds: tuple[float, ...] = (15.0, 30.0, 45.0, 60.0)
+    upload_backoff_seconds: tuple[float, ...] = DEFAULT_BACKOFF_SECONDS
     max_attempts: int = DEFAULTS['max_attempts']
-    api_concurrency: int = DEFAULTS['api_concurrency']
     broken_tag: str = DEFAULTS['broken_tag']
     recheck_tag: str = DEFAULTS['recheck_tag']
     timezone: str = DEFAULTS['timezone']
@@ -907,6 +1043,8 @@ class Config:
     alien_recheck_hours: float = DEFAULTS['alien_recheck_hours']
     backup_interval_minutes: float = DEFAULTS['backup_interval_minutes']
     redownload_broken: bool = DEFAULTS['redownload_broken']
+    # Дней без движения перекачки до «hashd перестал ждать»; -1 — без срока.
+    redownload_stall_days: int = DEFAULTS['redownload_stall_days']
     redownload_immediately: bool = DEFAULTS['redownload_immediately']
     verified_tag_enabled: bool = DEFAULTS['verified_tag_enabled']
     verified_tag: str = DEFAULTS['verified_tag']
@@ -918,10 +1056,25 @@ class Config:
     once: bool = False
     dry_run: bool = False
     state_dir: Path | None = None
-    # Не из файла: где лежат settings.ini и config.ini WebTLO (клиенты
-    # hashd следуют за WebTLO; None — сравнивать не с чем).
+    # Не из файла: где лежат settings.ini и config.ini WebTLO (клиентов
+    # hashd берёт из config.ini WebTLO; None — сравнивать не с чем).
     settings_path: Path | None = None
     webtlo_path: Path | None = None
+
+    @property
+    def stall_limit_seconds(self) -> float | None:
+        """Сколько секунд работы перекачка может стоять без движения;
+        None — без срока (redownload_stall_days = -1)."""
+        if self.redownload_stall_days < 0:
+            return None
+        return self.redownload_stall_days * 86400.0
+
+    @property
+    def stall_limit_text(self) -> str:
+        """«5 д» или «без срока» — для экрана и waiting.log."""
+        if self.redownload_stall_days < 0:
+            return 'без срока'
+        return f'{self.redownload_stall_days} д'
 
     @classmethod
     def from_config_ini(cls, path: Path) -> Config:
@@ -936,19 +1089,19 @@ class Config:
         if host == 'custom':
             host = get('torrent-tracker', 'report_url_custom')
         if not host:
-            raise ValueError('В config.ini не указан хост API.')
+            raise ValueError('В config.ini не указан адрес Keepers API.')
         host = host if '://' in host else 'https://' + host
         api_url = host.rstrip('/') + '/krs/api/v1/'
         parsed = urllib.parse.urlsplit(api_url)
         if parsed.scheme not in ('http', 'https') or not parsed.hostname or parsed.username:
-            raise ValueError('Неверный URL API.')
+            raise ValueError('Неверный адрес Keepers API в config.ini.')
         try:
             user_id = int(get('torrent-tracker', 'user_id', '0'))
         except ValueError:
-            raise ValueError('config.ini: user_id должен быть целым.') from None
+            raise ValueError('config.ini: В user_id должно быть целое число.') from None
         api_key = get('torrent-tracker', 'api_key')
         if user_id <= 0 or not api_key:
-            raise ValueError('config.ini: нужны user_id и api_key.')
+            raise ValueError('config.ini: Нужны user_id и api_key.')
 
         clients = webtlo_clients(parser, warn=True)
         if not clients:
@@ -961,7 +1114,7 @@ class Config:
             try:
                 port = int(get('proxy', 'port', '0') or 0)
             except ValueError:
-                raise ValueError('[proxy] port должен быть целым.') from None
+                raise ValueError('[proxy] port: Нужно целое число.') from None
             proxy = ProxyConfig(
                 enabled=True, kind=kind, host=hostname, port=port,
                 login=get('proxy', 'login'),
@@ -997,7 +1150,7 @@ class Config:
             try:
                 return int(raw)
             except ValueError:
-                raise ValueError(f'[{section}] {key}: ожидалось целое, получено {raw!r}') from None
+                raise ValueError(f'[{section}] {key}: Нужно целое число, а указано {raw!r}.') from None
 
         def get_float(section: str, key: str, default: float) -> float:
             raw = get(section, key, str(default))
@@ -1006,7 +1159,7 @@ class Config:
             try:
                 return float(raw)
             except ValueError:
-                raise ValueError(f'[{section}] {key}: ожидалось число, получено {raw!r}') from None
+                raise ValueError(f'[{section}] {key}: Нужно число, а указано {raw!r}.') from None
 
         def get_bool(section: str, key: str, default: bool) -> bool:
             raw = get(section, key, 'true' if default else 'false')
@@ -1014,33 +1167,26 @@ class Config:
 
         def get_list_float(section: str, key: str,
                            default: tuple[float, ...]) -> tuple[float, ...]:
-            raw = get(section, key)
-            if not raw:
-                return default
             try:
-                values = tuple(float(x.strip()) for x in raw.split(',') if x.strip())
+                values = _split_float(get(section, key))
             except ValueError:
-                raise ValueError(f'[{section}] {key}: список чисел через запятую.') from None
+                raise ValueError(f'[{section}] {key}: Нужен список чисел через запятую.') from None
             return values or default
 
         def get_list_str(section: str, key: str,
                          default: tuple[str, ...]) -> tuple[str, ...]:
-            raw = get(section, key)
-            if not raw:
-                return default
-            values = tuple(x.strip() for x in raw.split(',') if x.strip())
-            return values or default
+            return _split_str(get(section, key)) or default
 
         if not parser.has_section('api'):
-            raise ValueError('Нет секции [api].')
+            raise ValueError('В settings.ini нет секции [api].')
         api_url = get('api', 'url').rstrip('/') + '/'
         parsed = urllib.parse.urlsplit(api_url)
         if parsed.scheme not in ('http', 'https') or not parsed.hostname:
-            raise ValueError('[api] url: неверный URL.')
+            raise ValueError('[api] url: Неверный адрес Keepers API.')
         user_id = get_int('api', 'user_id', 0)
         api_key = get('api', 'api_key')
         if user_id <= 0 or not api_key:
-            raise ValueError('[api] требуются user_id > 0 и api_key.')
+            raise ValueError('[api]: Нужны user_id (Больше 0) и api_key.')
 
         clients: list[ClientConfig] = []
         for section in parser.sections():
@@ -1050,13 +1196,13 @@ class Config:
             cid = int(m.group(1))
             host = get(section, 'host').strip()
             if not host or any(c in host for c in '/@?#'):
-                raise ValueError(f'[{section}] host: имя или IP-адрес.')
+                raise ValueError(f'[{section}] host: Нужно имя или IP-адрес.')
             if ':' in host and not host.startswith('['):
                 host = '[' + host + ']'
             ssl = enabled(get(section, 'ssl', 'false'))
             port = get_int(section, 'port', 0) or (443 if ssl else 80)
             if not 1 <= port <= 65535:
-                raise ValueError(f'[{section}] port: 1..65535.')
+                raise ValueError(f'[{section}] port: Нужно число от 1 до 65535.')
             clients.append(ClientConfig(
                 id=cid,
                 base_url=f'{"https" if ssl else "http"}://{host}:{port}/',
@@ -1089,9 +1235,9 @@ class Config:
             remote = get(section, 'remote')
             local = get(section, 'local')
             if cid < 1 or not remote or not local:
-                raise ValueError(f'[{section}] нужны client_id > 0, remote и local.')
+                raise ValueError(f'[{section}]: Нужны client_id (Больше 0), remote и local.')
             if (cid, remote) in seen_maps:
-                raise ValueError(f'[{section}] дублирует path-map для {cid}:{remote}.')
+                raise ValueError(f'[{section}]: Замена пути {remote} для клиента {cid} уже есть.')
             seen_maps.add((cid, remote))
             path_maps.append(PathMap(client_id=cid, remote=remote, local=local))
         path_maps.sort(key=lambda p: len(p.remote), reverse=True)
@@ -1103,9 +1249,9 @@ class Config:
             cid = get_int(section, 'client_id', 0)
             local = get(section, 'local')
             if cid < 1 or not local:
-                raise ValueError(f'[{section}] нужны client_id > 0 и local.')
+                raise ValueError(f'[{section}]: Нужны client_id (Больше 0) и local.')
             if cid in roots:
-                raise ValueError(f'[{section}] дублирует root для клиента {cid}.')
+                raise ValueError(f'[{section}]: Для клиента {cid} [root-N] уже задан.')
             roots[cid] = local
 
         disk_readers = read_disks_section(path)
@@ -1146,11 +1292,9 @@ class Config:
             plan_concurrency=get_int('runtime', 'plan_concurrency',
                                      DEFAULTS['plan_concurrency']),
             decoding_encodings=get_list_str('hash', 'decoding_encodings',
-                                            ('utf-8', 'cp1251', 'koi8-r')),
+                                            DEFAULT_ENCODINGS),
             client_requests_per_second=get_float('runtime', 'client_requests_per_second',
                                                  DEFAULTS['client_requests_per_second']),
-            client_retry_backoff=get_list_float('runtime', 'client_retry_backoff',
-                                                (1.0, 3.0, 10.0)),
             log_level=get('runtime', 'log_level', DEFAULTS['log_level']).lower(),
             log_max_mb=max(0.0, get_float('runtime', 'log_max_mb',
                                           DEFAULTS['log_max_mb'])),
@@ -1163,11 +1307,11 @@ class Config:
             upload_threshold=get_int('upload', 'threshold',
                                      DEFAULTS['upload_threshold']),
             upload_backoff_seconds=get_list_float('upload', 'backoff_seconds',
-                                                  (30.0, 60.0, 120.0, 300.0, 600.0)),
-            max_attempts=get_int('upload', 'max_attempts',
-                                 DEFAULTS['max_attempts']),
-            api_concurrency=get_int('upload', 'api_concurrency',
-                                    DEFAULTS['api_concurrency']),
+                                                  DEFAULT_BACKOFF_SECONDS),
+            # До v1.7.4 опция была в [upload]; переносится при запуске.
+            max_attempts=get_int('runtime' if parser.has_option(
+                                     'runtime', 'max_attempts') else 'upload',
+                                 'max_attempts', DEFAULTS['max_attempts']),
             broken_tag=get('runtime', 'broken_tag', DEFAULTS['broken_tag']),
             recheck_tag=get('runtime', 'recheck_tag', DEFAULTS['recheck_tag']),
             timezone=get('runtime', 'timezone', DEFAULTS['timezone']),
@@ -1179,6 +1323,8 @@ class Config:
                                               DEFAULTS['backup_interval_minutes']),
             redownload_broken=get_bool('runtime', 'redownload_broken',
                                        DEFAULTS['redownload_broken']),
+            redownload_stall_days=get_int('runtime', 'redownload_stall_days',
+                                          DEFAULTS['redownload_stall_days']),
             redownload_immediately=get_bool('runtime', 'redownload_immediately',
                                              DEFAULTS['redownload_immediately']),
             verified_tag_enabled=get_bool('runtime', 'verified_tag_enabled',
@@ -1215,55 +1361,60 @@ class Config:
     def _validate(self) -> None:
         import math
         if self.mib_per_second_per_disk < 0 or not math.isfinite(self.mib_per_second_per_disk):
-            raise ValueError('[hash] mib_per_second_per_disk должен быть >= 0.')
+            raise ValueError('[hash] mib_per_second_per_disk: Нужно число не меньше 0.')
         if self.hash_buffer_mib < 1:
-            raise ValueError('[hash] hash_buffer_mib должен быть >= 1.')
+            raise ValueError('[hash] hash_buffer_mib: Нужно число не меньше 1.')
         if self.readers_per_disk < 1:
-            raise ValueError('[hash] readers_per_disk должен быть >= 1.')
+            raise ValueError('[hash] readers_per_disk: Нужно число не меньше 1.')
         if self.disk_feed_batch < 1:
-            raise ValueError('[hash] disk_feed_batch должен быть >= 1.')
+            raise ValueError('[hash] disk_feed_batch: Нужно число не меньше 1.')
         if self.disk_queue_buffer < 1:
-            raise ValueError('[hash] disk_queue_buffer должен быть >= 1.')
+            raise ValueError('[hash] disk_queue_buffer: Нужно число не меньше 1.')
         if self.concurrent_disks < 0:
-            raise ValueError('[hash] concurrent_disks должен быть >= 0.')
+            raise ValueError('[hash] concurrent_disks: Нужно число не меньше 0.')
         if not self.decoding_encodings:
-            raise ValueError('[hash] decoding_encodings: нужен хотя бы один codec.')
+            raise ValueError('[hash] decoding_encodings: Нужна хотя бы одна кодировка.')
         import codecs
         for enc in self.decoding_encodings:
             try:
                 codecs.lookup(enc)
             except LookupError:
-                raise ValueError(f'[hash] decoding_encodings: неизвестный codec {enc!r}.') from None
+                raise ValueError(f'[hash] decoding_encodings: Неизвестная кодировка {enc!r}.') from None
         if self.client_requests_per_second < 0:
-            raise ValueError('[runtime] client_requests_per_second должен быть >= 0.')
+            raise ValueError('[runtime] client_requests_per_second: Нужно число не меньше 0.')
         if self.rescan_minutes <= 0:
-            raise ValueError('[runtime] rescan_minutes должен быть > 0.')
+            raise ValueError('[runtime] rescan_minutes: Нужно число больше 0.')
         if self.tags_reconcile_minutes < 0:
-            raise ValueError('[runtime] tags_reconcile_minutes должен быть >= 0.')
+            raise ValueError('[runtime] tags_reconcile_minutes: Нужно число не меньше 0.')
         if self.parse_concurrency < 0:
-            raise ValueError('[runtime] parse_concurrency должен быть >= 0.')
+            raise ValueError('[runtime] parse_concurrency: Нужно число не меньше 0.')
         if self.plan_concurrency < 0:
-            raise ValueError('[runtime] plan_concurrency должен быть >= 0.')
+            raise ValueError('[runtime] plan_concurrency: Нужно число не меньше 0.')
         if self.log_level not in ('debug', 'info', 'warning', 'error'):
-            raise ValueError('[runtime] log_level: debug|info|warning|error.')
+            raise ValueError('[runtime] log_level: Нужно debug, info, warning или error.')
         if self.upload_batch_torrents < 1 or self.upload_batch_torrents > 100:
-            raise ValueError('[upload] batch_torrents должен быть 1..100.')
+            raise ValueError('[upload] batch_torrents: Нужно число от 1 до 100.')
         if self.upload_batch_files < 1 or self.upload_batch_files > 10000:
-            raise ValueError('[upload] batch_files должен быть 1..10000.')
+            raise ValueError('[upload] batch_files: Нужно число от 1 до 10 000.')
         if self.upload_max_payload_kb < 100:
-            raise ValueError('[upload] max_payload_kb должен быть >= 100.')
+            raise ValueError('[upload] max_payload_kb: Нужно число не меньше 100.')
         if self.upload_threshold < 1:
-            raise ValueError('[upload] threshold должен быть >= 1.')
+            raise ValueError('[upload] threshold: Нужно число не меньше 1.')
+        if not all(math.isfinite(v) and v >= 1
+                   for v in self.upload_backoff_seconds):
+            raise ValueError('[upload] backoff_seconds: Нужны числа не меньше 1 '
+                             'через запятую (Секунды).')
         if self.max_attempts < 1:
-            raise ValueError('[upload] max_attempts должен быть >= 1.')
-        if self.api_concurrency < 1:
-            raise ValueError('[upload] api_concurrency должен быть >= 1.')
+            raise ValueError('[runtime] max_attempts: Нужно число не меньше 1.')
+        if self.redownload_stall_days < 1 and self.redownload_stall_days != -1:
+            raise ValueError('[runtime] redownload_stall_days: Нужно целое число '
+                             'дней не меньше 1 или -1 (Без срока).')
         if self.broken_recheck_hours <= 0:
-            raise ValueError('[runtime] broken_recheck_hours должен быть > 0.')
+            raise ValueError('[runtime] broken_recheck_hours: Нужно число больше 0.')
         if self.alien_recheck_hours < 0:
-            raise ValueError('[runtime] alien_recheck_hours должен быть >= 0.')
+            raise ValueError('[runtime] alien_recheck_hours: Нужно число не меньше 0.')
         if self.backup_interval_minutes < 0:
-            raise ValueError('[backup] interval_minutes должен быть >= 0.')
+            raise ValueError('[backup] interval_minutes: Нужно число не меньше 0.')
         parse_timezone(self.timezone)
         names = [n for n in (self.broken_tag, self.recheck_tag,
                              self.verified_tag, self.redownloaded_tag,
@@ -1277,11 +1428,11 @@ class Config:
         if self.proxy.enabled:
             if self.proxy.kind not in ('HTTP', 'SOCKS4', 'SOCKS4A',
                                         'SOCKS5', 'SOCKS5H'):
-                raise ValueError('[proxy] type: HTTP, SOCKS4/4A или SOCKS5/5H.')
+                raise ValueError('[proxy] type: Нужно HTTP, SOCKS4, SOCKS4A, SOCKS5 или SOCKS5H.')
             if not self.proxy.host:
-                raise ValueError('[proxy] host обязателен при enabled = true.')
+                raise ValueError('[proxy] host: Нужен, когда enabled = true.')
             if not 1 <= self.proxy.port <= 65535:
-                raise ValueError('[proxy] port должен быть 1..65535 при enabled = true.')
+                raise ValueError('[proxy] port: Нужно число от 1 до 65535, когда enabled = true.')
 
     def write_settings_ini(self, path: Path) -> None:
         """Сгенерировать новый settings.ini (первый запуск / миграция
@@ -1295,9 +1446,8 @@ class Config:
 
         # --- Шапка ---
         add('; ============================================================================')
-        add(SETTINGS_HEADER)
-        add(SETTINGS_HEADER_2)
-        add('; Пароли хранятся в открытом виде — ограничьте права на файл.')
+        lines.extend(SETTINGS_HEADER)
+        add(SETTINGS_PASSWORDS)
         add('; ============================================================================')
         add('')
 
@@ -1319,7 +1469,7 @@ class Config:
         add(f'port = {self.proxy.port}')
         add('login = ' + quote_ini_value(self.proxy.login))
         add('password = ' + quote_ini_value(self.proxy.password))
-        rd_key, rd_default, rd_comments = _UPGRADEABLE['proxy'][0]
+        _key, rd_default, rd_comments = _UPGRADEABLE['proxy'][0]
         for c in rd_comments:
             add(c)
         add(f'remote_dns = {rd_default}')
@@ -1343,21 +1493,18 @@ class Config:
 
         # --- Хвост: примеры path-map / root ---
         add('; ============================================================================')
-        add('; Маппинг путей: если клиент сообщает путь, которого нет локально.')
+        lines.extend(SETTINGS_PATH_MAP)
         add('; ============================================================================')
         add('; [path-map-1]')
         add('; client_id = 1')
         add('; remote = C:\\Downloads')
         add('; local = E:\\Downloads')
         add('')
-        add('; Тип дисков: single — 1 поток чтения, raid — 3 потока,')
-        add('; или число потоков. Windows — буква диска, Linux — любая папка')
-        add('; на этом диске. Диски без строки читаются с readers_per_disk.')
-        add('; Заполняется мастером настройки (hashd --setup).')
+        lines.extend(SETTINGS_DISKS)
         add('; [disks]')
         add('; D = raid')
         add('')
-        add('; Переопределение корня загрузок для клиентов без save_path.')
+        lines.extend(SETTINGS_ROOT)
         add('; [root-1]')
         add('; client_id = 1')
         add('; local = D:\\qBittorrent\\downloads')

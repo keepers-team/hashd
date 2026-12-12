@@ -1,21 +1,6 @@
 #!/usr/bin/env python3
-"""hashd — хэширование локальных торрент-файлов и отправка SHA256 в API.
-
-    python hashd.py
-
-Читает settings.ini рядом со скриптом. При первом запуске, если найден
-только config.ini (формат WebTLO), создаётся settings.ini. Клиенты
-qBittorrent в settings.ini следуют за config.ini WebTLO (каждый проход,
-если он лежит рядом со скриптом); остальные настройки — только в
-settings.ini.
-
-При первом запуске в терминале открывается мастер настройки; settings.ini
-записывается в конце мастера. Запустить его снова: python hashd.py --setup
-
-При каждом запуске settings.ini дополняется недостающими опциями,
-очищается от устаревших, комментарии к опциям обновляются до текущих (см.
-config.upgrade_settings_ini). Значения пользователя не трогаются.
-"""
+"""hashd: запуск — аргументы, мастер настройки, settings.ini, логи,
+обновление базы, затем Hasher. Справка для пользователя — HELP_TEXT."""
 from __future__ import annotations
 
 import configparser
@@ -28,6 +13,7 @@ import shutil
 import signal
 import sqlite3
 import sys
+import threading
 import time
 import urllib.parse
 from collections import Counter
@@ -35,24 +21,26 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-__version__ = '1.7.3'
-
 try:
     from rich.console import Console
     from rich.logging import RichHandler
     from rich.text import Text
 except ImportError:
-    print('Ошибка: требуется rich. Установите: python -m pip install rich',
+    print('Ошибка: Не установлен модуль rich, без него hashd не запускается. '
+          'Установите его: python -m pip install rich',
           file=sys.stderr)
     raise SystemExit(2)
 
 from config import (
-    Config, upgrade_settings_ini, ClientConfig, DISK_KIND_READERS,
-    ini_value, LogFormatter, quote_ini_value, set_log_timezone, TIME_FORMAT,
-    to_log_tz, _UPGRADEABLE,
+    __version__, Config, upgrade_settings_ini, ClientConfig,
+    DISK_KIND_READERS, ini_value, LogFormatter, quote_ini_value,
+    set_log_timezone, SETTINGS_DISKS, SettingsUpgrade, TIME_FORMAT,
+    to_log_tz, webtlo_clients, _UPGRADEABLE,
 )
 from core import Http, RequestError, TorrentClient
+from display import format_span
 from engine import Hasher, lower_priority, _short_error_msg
+from matcher import map_save_path
 from state import ProcessLock, State
 from workers import device_of
 
@@ -65,6 +53,29 @@ ALIEN_LOG_FILENAME = 'alien.log'
 MAIN_LOG_FILENAME = 'hashd.log'
 
 log = logging.getLogger('hashd')
+
+HELP_TEXT = """\
+hashd — Проверка раздач, которые хранитель держит в qBittorrent.
+
+hashd читает файлы раздач, проверяет их куски по .torrent и отправляет
+хэши SHA-256 файлов в Keepers API. Проблемную раздачу он отправляет на
+перепроверку в qBittorrent и, если это включено, на перекачку. Состояние
+каждой раздачи видно по меткам hashd в qBittorrent: Verified, Recheck,
+Recheck + Redownload, Redownloaded, !broken!.
+
+Запуск:
+  python hashd.py
+
+  hashd.py лежит в папке data WebTLO, рядом с config.ini. При первом
+  запуске в окне терминала открывается мастер настройки: Он создаёт
+  settings.ini. Клиентов hashd каждый проход берёт из config.ini WebTLO,
+  остальные настройки — В settings.ini.
+
+Параметры:
+  --setup         Открыть мастер настройки и изменить settings.ini
+                  (Только в окне терминала).
+  --version, -V   Показать версию.
+  --help, -h      Показать эту справку."""
 
 # ASCII-art баннер: «#» = символ хэша, тематично для hash daemon.
 # Ширина каждой строки — 29 символов. Подзаголовок центрирован.
@@ -93,7 +104,7 @@ def script_dir() -> Path:
 
 
 def wait_if_tty(console: Console,
-                message: str = 'Нажмите Enter для выхода...') -> None:
+                message: str = 'Нажмите Enter, чтобы закрыть окно.') -> None:
     """Не даём окну закрыться до того, как пользователь прочтёт сообщение.
     Пауза — только в интерактивном терминале; при перенаправлении ввода/вывода
     пропускается."""
@@ -125,12 +136,12 @@ def handle_special_args(argv: list[str]) -> bool:
             print(__version__)
             raise SystemExit(0)
         if arg in ('--help', '-h'):
-            print(__doc__)
+            print(HELP_TEXT)
             print(f'\nВерсия: {__version__}')
             raise SystemExit(0)
-        print(f'Неизвестный аргумент: {arg}\n'
+        print(f'Неизвестный параметр: {arg}\n'
               'Все настройки задаются в settings.ini рядом со скриптом.\n'
-              'Поддерживаются только --setup, --version и --help.',
+              'Можно указать только --setup, --version или --help.',
               file=sys.stderr)
         raise SystemExit(2)
     return setup
@@ -144,8 +155,8 @@ def migrate_config_to_settings(config_path: Path, settings_path: Path,
     config.write_settings_ini(settings_path)
     console.print(f'[green]Создан[/] [bold]{settings_path.name}[/] '
                   f'из [bold]{config_path.name}[/].')
-    console.print('[dim]Клиенты следуют за config.ini WebTLO; остальные '
-                  'настройки — в settings.ini.[/]\n')
+    console.print('[dim]Список клиентов hashd берёт из config.ini WebTLO в '
+                  'каждом проходе. Остальные настройки — В settings.ini.[/]\n')
 
 
 def _file_handler(path: Path, level: int,
@@ -214,11 +225,19 @@ def setup_alien_log(state_dir: Path) -> logging.Logger:
 
 
 LOGS_CLEANED_KEY = 'logs_cleaned_v172'
+# Разовый шаг settings.ini для v1.7.2 (config.upgrade_settings_ini)
+# сделан: отметка в базе. LOGS_CLEANED_KEY ставит каждый запуск v1.7.2 и
+# новее — по нему шаг считается сделанным и у баз v1.7.2 / v1.7.3.
+SETTINGS_V172_KEY = 'settings_v172'
 _OPENED_AT_RE = re.compile(r'=== hashd\.(?:broken|errors|alien): .* opened at .* ===\s*$')
 _OLD_RECORD_RE = re.compile(r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [A-Z]+ ')
-# Настоящие ошибки v1.7.1 в errors.log; всё остальное там — найденные
+# Настоящие ошибки в errors.log; всё остальное там — найденные
 # и обработанные проблемы раздач, они уже есть в broken.log.
-_REAL_ERROR_PREFIXES = ('Отправка в API', 'HTTP 413', 'Бэкап')
+# Старые слова v1.7.1 («Отправка в API», «Бэкап») остаются: по ним
+# узнаются строки старых логов.
+_REAL_ERROR_PREFIXES = ('Отправка в API', 'HTTP 413', 'Бэкап',
+                        'Отправка хэшей в Keepers API',
+                        'Keepers API отклоняет', 'Резервная копия')
 
 
 def cleanup_logs_v172(state_dir: Path) -> tuple[int, int]:
@@ -343,26 +362,17 @@ def read_webtlo_login(config_path: Path) -> str:
 
 
 def read_webtlo_skipped(config_path: Path) -> list[tuple[str, str]]:
-    """Клиенты WebTLO, которые hashd пропускает: [(имя, причина)].
-    Те же правила, что в config.webtlo_clients (исключённые в WebTLO
-    hashd проверяет)."""
+    """Клиенты WebTLO, которые hashd пропускает: [(имя, причина)] — по тем
+    же правилам, что config.webtlo_clients (исключённые в WebTLO hashd
+    проверяет)."""
     parser = _read_webtlo(config_path)
     if parser is None:
         return []
-    try:
-        qt = int(ini_value(parser.get('other', 'qt', fallback='0')) or 0)
-    except ValueError:
-        return []
     skipped: list[tuple[str, str]] = []
-    for index in range(1, qt + 1):
-        section = f'torrent-client-{index}'
-        if not parser.has_section(section):
-            continue
-        name = (ini_value(parser.get(section, 'comment', fallback=''))
-                or f'Клиент {index}')
-        kind = ini_value(parser.get(section, 'client', fallback='utorrent'))
-        if kind.lower() != 'qbittorrent':
-            skipped.append((name, 'не qBittorrent'))
+    try:
+        webtlo_clients(parser, skipped=skipped)
+    except ValueError:
+        pass  # ошибки config.ini уже показало чтение настроек
     return skipped
 
 
@@ -398,22 +408,6 @@ def read_webtlo_folders(config_path: Path) -> dict[int, list[str]]:
     return {k: v for k, v in folders.items() if v}
 
 
-def _mapped_base(config, client_id: int, save_path: str) -> str:
-    """Папка загрузки клиента → локальный путь, как в local_root(),
-    но без обращения к диску."""
-    base = config.roots.get(client_id, save_path) or ''
-    normalized = base.replace('\\', '/')
-    windows = bool(re.match(r'^(?:[A-Za-z]:/|//)', normalized))
-    for pm in config.path_maps:
-        prefix = pm.remote.replace('\\', '/').rstrip('/')
-        left, right = ((normalized.casefold(), prefix.casefold())
-                       if windows else (normalized, prefix))
-        if pm.client_id == client_id and prefix and (
-                left == right or left.startswith(right + '/')):
-            return pm.local + normalized[len(prefix):]
-    return base
-
-
 _DRIVE_RE = re.compile(r'([A-Za-z]):')
 
 
@@ -430,7 +424,7 @@ def _describe_error(exc: Exception, timeout: float) -> str:
     if 'не удалось войти' in low:
         return 'неверный логин или пароль'
     if 'timeout' in low or 'таймаут' in low or 'timed out' in low:
-        return f'таймаут ({timeout:g} с)'
+        return f'нет ответа за {timeout:g} с'
     if 'refused' in low or 'отклон' in low or '10061' in low:
         return 'соединение отклонено'
     if 'getaddrinfo' in low or 'name or service' in low or '11001' in low:
@@ -555,10 +549,10 @@ class SetupWizard:
             if strictly_positive:
                 self.say('Введите число больше 0.', style='yellow')
             elif integer:
-                self.say(f'Введите целое число от {int(minimum)}.',
+                self.say(f'Введите целое число не меньше {int(minimum)}.',
                          style='yellow')
             else:
-                self.say(f'Введите число от {_fmt_num(minimum)}.',
+                self.say(f'Введите число не меньше {_fmt_num(minimum)}.',
                          style='yellow')
 
     def ask_text(self, question: str, default: str) -> str:
@@ -575,6 +569,8 @@ class SetupWizard:
 
     def ask_retry(self, question: str) -> str:
         """Retry / Continue / Quit; Quit завершает мастер."""
+        self.explain('Retry — Проверить ещё раз. Continue — Продолжить без '
+                     'них. Quit — Выйти без сохранения.')
         answer = self.ask_choice(question, ['Retry', 'Continue', 'Quit'],
                                  'Retry')
         if answer == 'Quit':
@@ -595,9 +591,9 @@ class SetupWizard:
         try:
             while True:
                 self.say('=' * 64)
-                self.say(' Первый запуск hashd: настройка' if self.first_run
+                self.say(' Настройка hashd перед первым запуском' if self.first_run
                          else ' Настройка hashd (--setup)', style='bold')
-                self.say(' Enter — принять значение по умолчанию.')
+                self.say(' Нажмите Enter, чтобы принять значение по умолчанию.')
                 self.say('=' * 64)
                 self.step_found()
                 self.step_connections()
@@ -632,33 +628,35 @@ class SetupWizard:
         if self.webtlo_login:
             user += f' ({self.webtlo_login})'
         self.say(f'  Пользователь форума: {user}')
-        clients = f'  Клиентов: {len(c.clients)}'
+        clients = f'  Клиентов qBittorrent: {len(c.clients)}'
         if self.webtlo_skipped:
             n = len(self.webtlo_skipped)
-            clients += (f' (пропущено {n}: '
+            clients += (f' (Пропущено {n}: '
                         + ', '.join(f'{name} — {why}'
                                     for name, why in self.webtlo_skipped)
                         + ')')
         self.say(clients)
         if c.proxy.enabled:
-            self.say(f'  Прокси (для отчётов): {c.proxy.kind} '
+            self.say(f'  Прокси для Keepers API: {c.proxy.kind} '
                      f'{c.proxy.host}:{c.proxy.port}')
         else:
-            self.say('  Прокси (для отчётов): выключен')
-        self.say(f'  API отчётов: {c.api_url}')
+            self.say('  Прокси для Keepers API: Нет')
+        self.say(f'  Адрес Keepers API: {c.api_url}')
         if not self.ask_yes('Всё верно?', True):
             if self.first_run:
                 self.explain('Исправьте настройки в WebTLO и запустите hashd '
                              'снова.\nsettings.ini не сохранён.')
             else:
-                self.explain('Исправьте секции [api], [proxy] и [client-N] '
-                             'в settings.ini и запустите hashd --setup '
-                             'снова.\nsettings.ini не изменён.')
+                self.explain('Клиентов исправьте в WebTLO (Секции [client-N] '
+                             'обновляются из config.ini WebTLO в каждом '
+                             'проходе).\nКлюч и прокси исправьте в секциях '
+                             '[api] и [proxy] settings.ini. Затем снова '
+                             'запустите hashd --setup.\nsettings.ini не '
+                             'изменён.')
             raise SetupQuit()
 
     def _new_client(self, cc: ClientConfig) -> TorrentClient:
-        return TorrentClient(cc, self.config.client_requests_per_second,
-                             self.config.client_retry_backoff)
+        return TorrentClient(cc, self.config.client_requests_per_second)
 
     def _check_client(self, cc: ClientConfig) -> tuple[bool, str, Any]:
         """(ok, версия или текст ошибки, клиент). При успехе клиент
@@ -712,7 +710,7 @@ class SetupWizard:
     def _check_api(self) -> tuple[bool, str]:
         c = self.config
         api = Http(c.api_url, c.api_timeout, str(c.user_id), c.api_key,
-                   c.proxy.as_dict(), retries=0)
+                   c.proxy.as_dict())
         try:
             code, _, _ = api.request(
                 'GET', f'keeper/{c.user_id}/reports',
@@ -725,7 +723,7 @@ class SetupWizard:
             return False, f'ключ не принят (HTTP {code})'
         if code >= 500:
             return False, f'ошибка сервера (HTTP {code})'
-        return True, 'OK (сервер отвечает, ключ не отклонён)'
+        return True, 'В порядке (Сервер отвечает, ключ не отклонён)'
 
     def _client_line(self, cc: ClientConfig, text: str, width: int) -> str:
         return f'  {cc.comment:<{width}}  {_client_address(cc):<21}  {text}'
@@ -733,7 +731,8 @@ class SetupWizard:
     def step_connections(self) -> None:
         c = self.config
         self.header(2, 'Проверка подключения')
-        self.explain('Проверяю вход в каждый клиент и ключ API.')
+        self.explain('Проверка входа в каждый клиент qBittorrent и ключа '
+                     'Keepers API.')
         width = max((len(cc.comment) for cc in c.clients), default=0)
         results: dict[int, tuple[bool, str]] = {}
         pending = list(c.clients)
@@ -760,15 +759,16 @@ class SetupWizard:
             good = [cc for cc in c.clients if results[cc.id][0]]
             failed = [cc for cc in c.clients if not results[cc.id][0]]
             versions = Counter(results[cc.id][1] or '?' for cc in good)
-            line = f'Итого: {len(good)} из {len(c.clients)} в порядке'
+            line = f'Клиенты: {len(good)} из {len(c.clients)} в порядке'
             if versions:
-                line += (' (' + ', '.join(f'{v} — {n}' for v, n in
-                                          versions.most_common()) + ')')
+                line += (' (Версии qBittorrent: '
+                         + ' · '.join(f'{v} — {n}' for v, n in
+                                      versions.most_common()) + ')')
             self.say(line + '.')
             for cc in failed:
                 self.say(self._client_line(cc, results[cc.id][1], width),
                          style='red')
-            self.say(f'  API (пользователь {c.user_id})  {api_ok[1]}',
+            self.say(f'  Keepers API (Пользователь {c.user_id})  {api_ok[1]}',
                      style=None if api_ok[0] else 'red')
             if not failed and api_ok[0]:
                 break
@@ -810,7 +810,7 @@ class SetupWizard:
             k = (cid, folder)
             if k in dev_of_base:
                 return dev_of_base[k]
-            base = _mapped_base(self.config, cid, folder)
+            base = map_save_path(self.config, cid, folder)
             dev: str | None = None
             root = Path(base) if base else None
             if root is not None:
@@ -854,11 +854,13 @@ class SetupWizard:
                     per[d] = per.get(d, 0) + 1
             n = len(webtlo)
             self.explain(
-                'По config.ini WebTLO (data-folder разделов), '
-                f'{n} {_plural(n, "клиент", "клиента", "клиентов")}: '
-                + ', '.join(f'{labels[d][0]} {k}' for d, k in
-                            sorted(per.items(),
-                                   key=lambda x: labels[x[0]][0]))
+                'Диски по config.ini WebTLO (Папки разделов у '
+                f'{n} {_plural(n, "клиента", "клиентов", "клиентов")}): '
+                + ' · '.join(f'{labels[d][0]} — {k} '
+                             f'{_plural(k, "клиент", "клиента", "клиентов")}'
+                             for d, k in
+                             sorted(per.items(),
+                                    key=lambda x: labels[x[0]][0]))
                 + '.')
 
         # 2. Сверка с клиентами: списки уже читаются в фоне с шага 2.
@@ -873,12 +875,13 @@ class SetupWizard:
             total = len(pending)
             ready = sum(1 for f in futures if f.done())
             with self.console.status(
-                    f'Сверка с клиентами: {ready}/{total}') as status:
+                    f'Чтение списков раздач клиентов: {ready}/{total}') as status:
                 for done, fut in enumerate(as_completed(futures), 1):
                     cc = futures[fut]
                     paths, _count, error = fut.result()
                     del self._prefetch[cc.id]
-                    status.update(f'Сверка с клиентами: {done}/{total}')
+                    status.update(f'Чтение списков раздач клиентов: '
+                                  f'{done}/{total}')
                     if error:
                         errors[cc.id] = error
                         continue
@@ -891,7 +894,7 @@ class SetupWizard:
             failed = [cc for cc in pending if cc.id in errors]
             if not failed:
                 break
-            self.say('Не ответили при сверке:', style='yellow')
+            self.say('Не отдали список раздач:', style='yellow')
             for cc in failed:
                 self.say(self._client_line(cc, errors[cc.id], width),
                          style='red')
@@ -902,10 +905,10 @@ class SetupWizard:
         n_torrents = sum(sum(d.values()) for d in actual.values())
         total = len(self.ok_clients)
         self.explain(
-            f'Сверка с клиентами: {_fmt_int(n_torrents)} '
-            f'{_plural(n_torrents, "раздача", "раздачи", "раздач")}, '
-            f'{len(actual)} из {total} '
-            f'{_plural(total, "клиента", "клиентов", "клиентов")}.')
+            f'Списки раздач получены от {len(actual)} из {total} '
+            f'{_plural(total, "клиента", "клиентов", "клиентов")}: '
+            f'{_fmt_int(n_torrents)} '
+            f'{_plural(n_torrents, "раздача", "раздачи", "раздач")}.')
 
         diffs = [(cc, webtlo[cc.id], set(actual[cc.id]))
                  for cc in self.ok_clients
@@ -913,9 +916,9 @@ class SetupWizard:
                  and set(actual[cc.id]) != webtlo[cc.id]]
         if diffs:
             n = len(diffs)
-            self.explain(f'Расходится с WebTLO: {n} '
-                         f'{_plural(n, "клиент", "клиента", "клиентов")} '
-                         '(учитываются оба источника):')
+            self.explain('Диски в клиенте и в WebTLO различаются у '
+                         f'{n} {_plural(n, "клиента", "клиентов", "клиентов")} '
+                         '(Учитываются диски из обоих источников):')
             for cc, w, a in diffs[:10]:
                 self.explain(f'  [{cc.id}] {cc.comment}: WebTLO {label(w)}, '
                              f'в клиенте {label(a)}')
@@ -948,12 +951,12 @@ class SetupWizard:
                 continue
             names = ', '.join(labels[d][0] for d in mine)
             if len(mine) == 1:
-                text = (f'его диск {names} (по WebTLO) не проверен и будет '
-                        'читаться\nкак Single (1 поток).')
+                text = (f'его диск {names} из WebTLO будет читаться\n'
+                        'как Single (1 поток).')
             else:
-                text = (f'его диски {names} (по WebTLO) не проверены и '
-                        'будут читаться\nкак Single (1 поток).')
-            self.explain(f'{cc.comment} не ответил: {text} '
+                text = (f'его диски {names} из WebTLO будут читаться\n'
+                        'как Single (1 поток).')
+            self.explain(f'{cc.comment} не ответил, поэтому {text} '
                          'Изменить позже: hashd --setup.')
         found = sorted(((labels[d][0], labels[d][1], len(c),
                          torrents_of.get(d, 0))
@@ -974,8 +977,8 @@ class SetupWizard:
                              'settings.ini.')
             return
         self.explain(f'Найдено дисков: {len(found)}.')
-        self.explain('Для RAID-массива hashd читает 3 раздачи одновременно, '
-                     'для одиночного\nдиска — 1: на одном диске лишние '
+        self.explain('С RAID-массива hashd читает 3 раздачи одновременно, '
+                     'с одиночного\nдиска — 1. На одиночном диске лишние '
                      'потоки только замедляют чтение.')
         for label, key, n_clients, n_torrents in found:
             self.say()
@@ -989,23 +992,23 @@ class SetupWizard:
             default = ('Raid' if current is not None and current >= 2
                        else 'Single')
             answer = self.ask_choice(
-                f'{label} — одиночный диск или RAID-массив?',
+                f'Диск {label}: Одиночный или RAID-массив?',
                 ['Single', 'Raid'], default)
             self.disks[key] = DISK_KIND_READERS[answer.lower()]
 
     def step_load(self) -> None:
         a = self.a
         self.header(4, 'Нагрузка на диски')
-        self.explain('Ограничение скорости чтения на один поток, МБ/с. '
-                     'На RAID (3 потока)\nдиск читает до 3× этого значения. '
-                     '0 — без ограничения.')
+        self.explain('Предел скорости чтения одного потока, МБ/с. '
+                     'С RAID (3 потока) hashd\nчитает до 3× этого значения. '
+                     '0 — Без ограничения.')
         a['mib_per_second_per_disk'] = self.ask_number(
             'Ограничение на поток, МБ/с?', a['mib_per_second_per_disk'],
             minimum=0, integer=False)
         self.say()
-        now = (f' (сейчас их {self.disk_count})' if self.disk_count
+        now = (f' (Найдено дисков: {self.disk_count})' if self.disk_count
                else '')
-        self.explain(f'Сколько дисков читать одновременно. 0 — все '
+        self.explain(f'Сколько дисков читать одновременно. 0 — Все '
                      f'сразу{now}.')
         a['concurrent_disks'] = self.ask_number(
             'Дисков одновременно?', a['concurrent_disks'],
@@ -1035,9 +1038,9 @@ class SetupWizard:
             a['redownload_immediately'] = False
             return
         self.say()
-        self.explain('Сразу — перепроверка и перекачка начинаются как '
-                     'только найдена проблема\n(больше нагрузка на диски). '
-                     'В конце — после прохода.')
+        self.explain('Now — Перепроверка и перекачка начинаются сразу, как '
+                     'только найдена проблема\n(Больше нагрузка на диски). '
+                     'End — В конце прохода.')
         answer = self.ask_choice(
             'Когда перепроверять и перекачивать?', ['Now', 'End'],
             'Now' if a['redownload_immediately'] else 'End')
@@ -1046,20 +1049,20 @@ class SetupWizard:
     def step_tags(self) -> None:
         a = self.a
         self.header(6, 'Метки')
-        self.explain('hashd ставит и снимает только свои метки, точно по '
-                     'имени.\nВаши собственные метки он не трогает.')
+        self.explain('hashd ставит и снимает только свои метки и узнаёт их '
+                     'по точному имени.\nВаши метки он не трогает.')
         a['broken_tag'] = self.ask_text('Метка для битых раздач?',
                                         a['broken_tag'])
         self.say()
-        self.explain('Метка «Verified» ставится на раздачи, прошедшие '
-                     'полную проверку,\nкогда все их хэши приняты Keepers '
-                     'API.')
+        self.explain('Метка Verified ставится на раздачу после полной '
+                     'проверки hashd или\nперепроверки qBittorrent, когда '
+                     'все её хэши приняты Keepers API.')
         a['verified_tag_enabled'] = self.ask_yes(
             'Ставить метку Verified?', a['verified_tag_enabled'])
         if a['redownload_broken']:
             self.say()
-            self.explain('«Recheck + Redownload» — раздача перекачивается, '
-                         '«Redownloaded» —\nперекачана и ждёт полной '
+            self.explain('Recheck + Redownload — Раздача перекачивается. '
+                         'Redownloaded — Раздача\nперекачана и ждёт полной '
                          'проверки hashd.')
             a['redownload_tags'] = self.ask_yes(
                 'Ставить метки Recheck + Redownload / Redownloaded?',
@@ -1068,14 +1071,15 @@ class SetupWizard:
     def step_rhythm(self) -> None:
         a = self.a
         self.header(7, 'Ритм работы')
-        self.explain('После прохода hashd ждёт и начинает новый: новые '
-                     'раздачи,\nперепроверки, повторные попытки.')
+        self.explain('После прохода hashd ждёт и начинает новый. В новом '
+                     'проходе он берёт\nновые раздачи, перепроверки и '
+                     'повторные попытки.')
         a['rescan_minutes'] = self.ask_number(
             'Минут между проходами?', a['rescan_minutes'],
             minimum=0, integer=False, strictly_positive=True)
         self.say()
-        self.explain('Недокачанные раздачи: хэшировать только уже полностью '
-                     'скачанные файлы.')
+        self.explain('Недокачанные раздачи: Если ответить Yes, hashd '
+                     'хэширует в них\nтолько полностью скачанные файлы.')
         a['hash_partial_torrents'] = self.ask_yes(
             'Хэшировать недокачанные раздачи?', a['hash_partial_torrents'])
 
@@ -1168,14 +1172,15 @@ class SetupWizard:
                 for key, readers in sorted(chosen.items()):
                     self.say('      ' + self._disk_line(key, readers))
             if self.unchecked_disks:
-                self.say('    Не проверены (клиент не ответил, выбрано '
-                         'Continue) — Single:')
+                self.say('    Без вопроса, читаются как Single (Клиент не '
+                         'ответил, выбрано Continue):')
                 for key, names in sorted(self.unchecked_disks.items()):
                     self.say('      ' + self._disk_line(key, self.disks[key])
                              + '   ' + ', '.join(names))
-            rest = 'Остальные настройки в settings.ini — по умолчанию'
+            rest = ('Остальные настройки в settings.ini имеют значения по '
+                    'умолчанию')
         else:
-            rest = 'Все настройки в settings.ini — по умолчанию'
+            rest = 'Все настройки в settings.ini имеют значения по умолчанию'
         manual = self._manual_changes()
         if manual:
             self.say(rest + ', кроме:')
@@ -1184,11 +1189,10 @@ class SetupWizard:
         else:
             self.say(rest + '.')
         self.say()
-        self.say('Чтобы запустить эту настройку снова, запустите скрипт '
-                 'с параметром --setup.')
+        self.say('Открыть эту настройку снова: hashd --setup.')
         self.say()
-        self.explain('Start — сохранить и запустить, Save — сохранить и '
-                     'выйти,\nAgain — начать настройку заново.')
+        self.explain('Start — Сохранить и запустить hashd. Save — Сохранить '
+                     'и выйти.\nAgain — Начать настройку заново.')
         return self.ask_choice('Что делаем?', ['Start', 'Save', 'Again'],
                                'Start')
 
@@ -1253,15 +1257,7 @@ def apply_settings_values(path: Path, values: dict[tuple[str, str], str],
     while out and out[-1] == '':
         out.pop()
     if disks:
-        out.extend([
-            '',
-            '[disks]',
-            '; Тип дисков: single — 1 поток чтения, raid — 3 потока, '
-            'или число.',
-            '; Windows — буква диска, Linux — любая папка на этом диске.',
-            '; Диски без строки читаются с readers_per_disk. '
-            'Мастер: hashd --setup.',
-        ])
+        out.extend(['', '[disks]', *SETTINGS_DISKS])
         for key, readers in sorted(disks.items()):
             out.append(f'{key} = {_disk_kind(readers)}')
     text = '\n'.join(out) + '\n'
@@ -1297,6 +1293,84 @@ def _rich_time(dt) -> Text:
     return Text(to_log_tz(dt.timestamp()).strftime(f'[{TIME_FORMAT}]'))
 
 
+def _settings_v172_done(settings_path: Path) -> bool:
+    """Разовый шаг settings.ini для v1.7.2 уже сделан: так отмечено в базе
+    hashd (папка базы — [runtime] state_dir из того же settings.ini). Базу
+    не удалось прочитать — шаг не делается (он меняет значения)."""
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        with settings_path.open(encoding='utf-8-sig') as source:
+            parser.read_file(source)
+    except (OSError, configparser.Error):
+        return False
+    raw = ini_value(parser.get('runtime', 'state_dir', fallback=''))
+    state_dir = (Path(raw).expanduser() if raw
+                 else settings_path.parent / 'hashd-state')
+    done = State.has_any_flag(state_dir, (SETTINGS_V172_KEY, LOGS_CLEANED_KEY))
+    return True if done is None else done
+
+
+def _settings_notes(up: SettingsUpgrade) -> list[str]:
+    """Строки для hashd.log: что изменилось в settings.ini."""
+    notes: list[str] = []
+    parts: list[str] = []
+    if up.added:
+        parts.append(f'Добавлено настроек {up.added}')
+    if up.removed:
+        parts.append(f'Удалено устаревших {up.removed}')
+    if up.changed:
+        parts.append(f'Заменено на новые значения по умолчанию {up.changed}')
+    if up.comments:
+        parts.append(f'Обновлено пояснений {up.comments}')
+    if parts:
+        notes.append(f'settings.ini обновлён: {" · ".join(parts)}.')
+    for old, new, key, value in up.moved:
+        kept = (f'значение {value} сохранено' if value
+                else 'значение пустое — По умолчанию')
+        notes.append(f'settings.ini: Опция {key} перенесена из [{old}] в '
+                     f'[{new}], {kept}.')
+    return notes
+
+
+def open_state(directory: Path, identity: str, console: Console) -> State:
+    """Открыть базу. Перед разовым обновлением базы (на большой базе —
+    минуты) — строка на экране и в hashd.log, пока идёт — время работы
+    (в окне терминала), в конце — сколько заняло."""
+    started: list[float] = []
+    done = threading.Event()
+    status = None
+
+    def on_upgrade(versions: list[str]) -> None:
+        nonlocal status
+        started.append(time.monotonic())
+        steps = (versions[0] if len(versions) == 1 else
+                 f'{", ".join(versions[:-1])} и {versions[-1]}')
+        log.info('Обновление базы до v%s (Шаги %s) — Один раз, может занять '
+                 'несколько минут.', __version__, steps)
+        if console.is_terminal:
+            status = console.status('Обновление базы…')
+            status.start()
+
+            def tick() -> None:
+                while not done.wait(1.0):
+                    status.update('Обновление базы… '
+                                  + format_span(time.monotonic()
+                                                - started[0]))
+            threading.Thread(target=tick, name='db-upgrade-clock',
+                             daemon=True).start()
+
+    try:
+        state = State(directory, identity, on_upgrade=on_upgrade)
+    finally:
+        done.set()
+        if status is not None:
+            status.stop()
+    if started:
+        log.info('Обновление базы: Готово за %s.',
+                 format_span(time.monotonic() - started[0]))
+    return state
+
+
 def main(argv: list[str] | None = None) -> int:
     setup_requested = handle_special_args(argv if argv is not None else sys.argv)
     console = Console()
@@ -1310,24 +1384,28 @@ def main(argv: list[str] | None = None) -> int:
     # Строки только для hashd.log (extra={'file_only': True}) — не на экран.
     for handler in logging.getLogger().handlers:
         handler.addFilter(lambda record: not getattr(record, 'file_only', False))
+    # Имя и версия — первыми: дальше каждый шаг пишет строку или полосу.
+    print_banner(console)
 
     script = script_dir()
     settings_path = script / SETTINGS_FILENAME
     config_path = script / CONFIG_FILENAME
 
     if setup_requested and not _interactive():
-        return fatal(console, '--setup работает только в интерактивном '
-                              'терминале.')
+        return fatal(console, '--setup задаёт вопросы, поэтому работает '
+                              'только в окне терминала (Не в службе и не '
+                              'по расписанию).')
 
     first_run = False
     if not settings_path.exists():
         if not config_path.exists():
             return fatal(
                 console,
-                f'Не найден ни {SETTINGS_FILENAME}, ни {CONFIG_FILENAME}.\n\n'
-                f'Искали:\n  {settings_path}\n  {config_path}\n\n'
-                f'Положите config.ini WebTLO рядом со скриптом для миграции,\n'
-                f'или создайте settings.ini вручную.',
+                f'Нет ни {SETTINGS_FILENAME}, ни {CONFIG_FILENAME}.\n\n'
+                f'Где искал hashd:\n  {settings_path}\n  {config_path}\n\n'
+                f'Положите config.ini из WebTLO рядом со скриптом: hashd '
+                f'возьмёт настройки из него.\n'
+                f'Или создайте settings.ini вручную.',
             )
         if _interactive():
             # Первый запуск в терминале: настройки собирает мастер, а
@@ -1338,37 +1416,31 @@ def main(argv: list[str] | None = None) -> int:
                 migrate_config_to_settings(config_path, settings_path,
                                            console)
             except (ValueError, OSError, configparser.Error) as exc:
-                return fatal(console, f'Не удалось перенести config.ini: {exc}')
+                return fatal(console, 'Не удалось создать settings.ini из '
+                                      f'config.ini WebTLO: {exc}')
 
     if first_run:
         try:
             draft = Config.from_config_ini(config_path)
         except (ValueError, OSError, configparser.Error) as exc:
-            return fatal(console, f'Не удалось перенести config.ini: {exc}')
+            return fatal(console, 'Не удалось прочитать config.ini WebTLO: '
+                                  f'{exc}')
         action = run_setup_wizard(console, settings_path, config_path, draft,
                                   first_run=True)
         if action != 'start':
             return 0
 
-    # Автообновление settings.ini: добавить недостающие опции из новых версий
-    # и удалить устаревшие; при переходе на v1.7.2 — новые имена меток и
-    # значения по умолчанию. Остальные значения и комментарии сохраняются.
-    settings_note = ''
+    # Автообновление settings.ini: добавить недостающие опции из новых
+    # версий, удалить устаревшие, перенести сменившие секцию; при переходе
+    # на v1.7.2 — новые имена меток и значения по умолчанию. Остальные
+    # значения пользователя сохраняются.
+    settings_notes: list[str] = []
     try:
-        added, removed, changed, comments = upgrade_settings_ini(settings_path)
-        parts: list[str] = []
-        if added:
-            parts.append(f'добавлено новых опций: {added}')
-        if removed:
-            parts.append(f'удалено устаревших: {removed}')
-        if changed:
-            parts.append(f'новые значения по умолчанию: {changed}')
-        if comments:
-            parts.append(f'обновлено комментариев: {comments}')
-        if parts:
-            settings_note = f'settings.ini: {"; ".join(parts)}.'
+        settings_notes = _settings_notes(upgrade_settings_ini(
+            settings_path, v172_done=_settings_v172_done(settings_path)))
     except (OSError, ValueError) as exc:
-        log.warning('settings.ini: не удалось автообновить: %s', exc)
+        log.warning('Не удалось обновить settings.ini (Новые настройки не '
+                    'добавлены): %s', exc)
 
     # Мастер настройки по --setup: правит существующий settings.ini.
     if setup_requested and not first_run:
@@ -1384,8 +1456,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         config = Config.from_settings_ini(settings_path)
     except (ValueError, OSError, configparser.Error) as exc:
-        if settings_note:
-            log.info(settings_note)
+        for note in settings_notes:
+            log.info(note)
         return fatal(console, f'Ошибка в {SETTINGS_FILENAME}:\n{exc}')
 
     set_log_timezone(config.timezone)
@@ -1403,39 +1475,43 @@ def main(argv: list[str] | None = None) -> int:
             f'{config.user_id}\0{config.api_url}'.encode()
         ).hexdigest()
         with ProcessLock(config.state_dir / 'worker.lock'):
-            state = State(config.state_dir, identity)
+            # hashd.log — до базы: строка об обновлении базы попадает и в
+            # него (errors.log и другие логи v1.7.1 сначала разбираются).
+            setup_main_log(config.state_dir, level, config.log_max_mb)
+            log.info('hashd %s запущен. Настройки: %s · База и логи: %s '
+                     '(hashd.log, errors.log, broken.log, alien.log, '
+                     'waiting.log).', __version__, settings_path,
+                     config.state_dir)
+            for note in settings_notes:
+                log.info(note)
+            state = open_state(config.state_dir, identity, console)
+            if not state.flag(SETTINGS_V172_KEY):
+                state.set_flag(SETTINGS_V172_KEY)
             cleaned = None
             if not state.flag(LOGS_CLEANED_KEY):
                 if state.migrated_v172:
                     cleaned = cleanup_logs_v172(config.state_dir)
                 state.set_flag(LOGS_CLEANED_KEY)
-            setup_main_log(config.state_dir, level, config.log_max_mb)
             errors_log = setup_errors_log(config.state_dir)
             broken_log = setup_broken_log(config.state_dir)
             alien_log = setup_alien_log(config.state_dir)
 
-            log.info('hashd %s запущен. Настройки: %s; база и логи: %s '
-                     '(hashd.log, errors.log, broken.log, alien.log, '
-                     'waiting.log).', __version__, settings_path,
-                     config.state_dir)
-            if settings_note:
-                log.info(settings_note)
             if state.migrated_v172:
-                log.info('База переведена на v1.7.2: учёт проблем, попыток, '
-                         'Verified и перекачек.')
+                log.info('База обновлена для v1.7.2: Теперь в ней хранятся '
+                         'проблемы раздач, число попыток, метки Verified и '
+                         'перекачки.')
             fixed = state.upgraded_v173.get('checked_ok', 0)
             if fixed:
-                log.info('База v1.7.3: %d раздач, проверенных по кускам, '
-                         'отмечены как проверенные — получат Verified, когда '
-                         'все их хэши приняты Keepers API.', fixed)
+                log.info('База обновлена для v1.7.3: Раздач с пройденной '
+                         'полной проверкой hashd — %d. Они получат Verified, '
+                         'когда все их хэши будут приняты Keepers API.', fixed)
             if cleaned is not None:
                 kept, dropped = cleaned
-                log.info('Логи v1.7.1 почищены: из errors.log убраны '
-                         'обработанные проблемы раздач (они есть в '
-                         'broken.log), оставлено ошибок: %d; убрано строк: '
-                         '%d.', kept, dropped)
+                log.info('Логи v1.7.1 разобраны: Из errors.log убраны '
+                         'проблемы раздач (Они уже есть в broken.log) · '
+                         'Ошибок оставлено %d · Строк убрано %d.',
+                         kept, dropped)
 
-            print_banner(console)
             lower_priority()
             hasher = Hasher(config, state, console,
                             broken_log, errors_log, alien_log)
@@ -1447,23 +1523,26 @@ def main(argv: list[str] | None = None) -> int:
             code = hasher.run()
 
         if config.once:
-            log.info('Остановка: один проход завершён (once = true)%s.',
-                     '' if code == 0 else f', код {code}')
+            log.info('Остановка: Один проход сделан (once = true)%s.',
+                     '' if code == 0 else f', код выхода {code}')
         if config.once and code == 0:
-            wait_if_tty(console, 'Готово. Нажмите Enter для выхода...')
+            wait_if_tty(console, 'Готово. Нажмите Enter, чтобы закрыть окно.')
         elif code not in (0, 130):
             wait_if_tty(console)
         return code
     except KeyboardInterrupt:
-        log.info('Остановка: Ctrl+C или сигнал остановки. Принятые Keepers '
-                 'API хэши остаются в кэше; непринятые результаты и '
-                 'очередь будут удалены при следующем запуске.')
+        log.info('Остановка: Ctrl+C или сигнал остановки. Хэши прочитанных '
+                 'раздач сохранены в базе, неотправленные будут отправлены '
+                 'в Keepers API при следующем запуске. Очередь чтения '
+                 'начнётся заново: Раздача, прерванная на середине, будет '
+                 'прочитана с начала.')
         return 130
     except (ValueError, OSError, configparser.Error, sqlite3.Error) as exc:
-        log.error('Остановка: ошибка: %s', exc)
+        log.error('Остановка из-за ошибки: %s', exc)
         return fatal(console, f'Ошибка: {exc}')
     except Exception as exc:
-        log.exception('Остановка: сбой hashd: %s', exc)
+        log.exception('Остановка из-за сбоя hashd (Подробности в errors.log): '
+                      '%s', exc)
         wait_if_tty(console)
         return 2
     finally:

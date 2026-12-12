@@ -72,7 +72,8 @@ class BackupThread(threading.Thread):
                       else self.state_dir / 'backups')
         backup_file = backup_dir / 'state-backup.sqlite'
 
-        log.info('Бэкап state.sqlite: раз в %g мин, если база изменилась → %s',
+        log.info('Резервная копия базы: Каждые %g мин, если база '
+                 'изменилась. Файл: %s',
                  self.config.backup_interval_minutes, backup_file)
 
         interval = self.config.backup_interval_minutes * 60
@@ -93,7 +94,7 @@ class BackupThread(threading.Thread):
             try:
                 self._maybe_backup(backup_file)
             except Exception as exc:
-                self.errors_log.error('Бэкап: %s', exc)
+                self.errors_log.error('Резервная копия базы не сделана: %s', exc)
 
     def _maybe_backup(self, backup_file: Path) -> None:
         sig_file = backup_file.with_name(backup_file.name + '.fingerprint')
@@ -103,20 +104,23 @@ class BackupThread(threading.Thread):
         except OSError:
             previous = ''
         if previous == current and backup_file.exists():
-            log.debug('Бэкап: база не изменилась с прошлого — пропущен.')
+            log.debug('Резервная копия не нужна: База не менялась с прошлой '
+                      'копии.')
             return
         if self._do_backup(backup_file):
             try:
                 sig_file.write_text(current, encoding='ascii')
             except OSError as exc:
-                log.debug('Бэкап: не записан отпечаток базы: %s', exc)
+                log.debug('Резервная копия сделана, но отпечаток базы не '
+                          'записан: %s', exc)
 
     def _do_backup(self, backup_file: Path) -> bool:
         """True — бэкап записан."""
         try:
             backup_file.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            self.errors_log.error('Бэкап: не могу создать каталог %s: %s',
+            self.errors_log.error('Резервная копия не сделана: Не удалось '
+                                  'создать папку %s: %s',
                                   backup_file.parent, exc)
             return False
 
@@ -127,18 +131,19 @@ class BackupThread(threading.Thread):
             needed = int(db_size * 1.3) + 50 * 1024 * 1024
             if free < needed:
                 self.errors_log.warning(
-                    'Бэкап пропущен: мало места на %s '
-                    '(свободно %.1f ГБ, нужно ~%.1f ГБ)',
+                    'Резервная копия пропущена: Мало места на %s '
+                    '(Свободно %.1f ГБ, нужно около %.1f ГБ).',
                     backup_file.parent, free / 1024**3, needed / 1024**3)
-                log.debug('Бэкап: пропущен (нехватка места)')
+                log.debug('Резервная копия пропущена: Мало места (См. errors.log).')
                 return False
         except OSError as exc:
-            self.errors_log.warning('Бэкап: не могу проверить место: %s', exc)
+            self.errors_log.warning('Резервная копия не сделана: Не удалось '
+                                    'узнать свободное место: %s', exc)
             return False
 
         tmp_file = backup_file.with_name(backup_file.name + '.tmp')
         started = time.monotonic()
-        log.debug('Бэкап: начат, %.1f МБ → %s',
+        log.debug('Резервная копия: Начата, база %.1f МБ, файл %s',
                   db_size / 1024**2, backup_file)
 
         try:
@@ -155,7 +160,7 @@ class BackupThread(threading.Thread):
                 final_size = backup_file.stat().st_size
             except OSError:
                 final_size = db_size
-            log.debug('Бэкап: завершён за %.1fс, %.1f МБ',
+            log.debug('Резервная копия готова за %.1f с: %.1f МБ',
                       elapsed, final_size / 1024**2)
             return True
         except Exception:
@@ -164,7 +169,7 @@ class BackupThread(threading.Thread):
                     tmp_file.unlink()
             except OSError:
                 pass
-            log.debug('Бэкап: ошибка (см. errors.log)')
+            log.debug('Резервная копия не сделана (См. errors.log).')
             raise
 
 
@@ -176,7 +181,7 @@ class UploadThread(threading.Thread):
         self.stop = stop
 
     def run(self) -> None:
-        log.debug('Поток отправки запущен.')
+        log.debug('Отправка хэшей в Keepers API: Фоновый поток запущен.')
         try:
             while not self.stop.is_set():
                 try:
@@ -185,13 +190,15 @@ class UploadThread(threading.Thread):
                 except KeyboardInterrupt:
                     return
                 except Exception as exc:
-                    log.exception('Ошибка в потоке отправки: %s', exc)
+                    log.exception('Сбой при отправке хэшей в Keepers API: %s '
+                                  '(Повтор через 5 с)', exc)
                     if self.stop.wait(5):
                         return
                 if self.stop.wait(1.0):
                     return
         finally:
-            log.debug('Поток отправки завершён.')
+            log.debug('Отправка хэшей в Keepers API: Фоновый поток '
+                      'остановлен.')
 
 
 class TagReconcileThread(threading.Thread):
@@ -219,7 +226,8 @@ class TagReconcileThread(threading.Thread):
         if interval <= 0:
             return
 
-        log.info('Синхронизация меток (фон): каждые %g мин',
+        log.info('Перепроверки, перекачки и метки проверяются в фоне '
+                 'каждые %g мин.',
                  self.hasher.config.tags_reconcile_minutes)
 
         next_at = time.monotonic() + interval
@@ -251,4 +259,5 @@ class TagReconcileThread(threading.Thread):
                 if active:
                     self.hasher._reconcile_tags(hashes=active)
             except Exception as exc:
-                log.exception('Ошибка в потоке синхронизации меток: %s', exc)
+                log.exception('Сбой фоновой проверки перепроверок, перекачек и '
+                              'меток: %s', exc)

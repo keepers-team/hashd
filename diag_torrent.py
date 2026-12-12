@@ -324,8 +324,7 @@ def _make_clients(config, client_id: int | None) -> dict[int, TorrentClient]:
     for c in config.clients:
         if client_id is not None and c.id != client_id:
             continue
-        clients[c.id] = TorrentClient(c, config.client_requests_per_second,
-                                      config.client_retry_backoff)
+        clients[c.id] = TorrentClient(c, config.client_requests_per_second)
     return clients
 
 

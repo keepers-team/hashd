@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 import zlib
 
 
@@ -35,7 +35,7 @@ class ProcessLock:
                 fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self.file.close()
-            raise ValueError('Каталог состояния уже используется другим процессом.') from None
+            raise ValueError('Папку базы (state_dir) уже использует другой запущенный hashd.') from None
         return self
 
     def __exit__(self, *args):
@@ -43,7 +43,10 @@ class ProcessLock:
 
 
 class State:
-    def __init__(self, directory: Path, identity: str):
+    def __init__(self, directory: Path, identity: str,
+                 on_upgrade: Callable[[list[str]], None] | None = None):
+        """on_upgrade(версии) вызывается до разового обновления базы (на
+        большой базе — минуты), чтобы экран и hashd.log не молчали."""
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.directory = directory
         self._local = threading.local()
@@ -51,6 +54,9 @@ class State:
                                   check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self._lock = threading.RLock()
+        upgrades = self._pending_upgrades()
+        if upgrades and on_upgrade is not None:
+            on_upgrade(upgrades)
 
         try:
             self.db.execute('SELECT piece_checked_at, piece_length, pieces_blob, '
@@ -86,8 +92,9 @@ class State:
                 except sqlite3.OperationalError:
                     self.db.close()
                     raise ValueError(
-                        'Схема state.sqlite устарела. Удалите state.sqlite '
-                        'в state_dir и перезапустите.') from exc
+                        'База state.sqlite слишком старая: Удалите её из '
+                        'state_dir и запустите hashd снова (Хэши будут '
+                        'посчитаны и отправлены заново).') from exc
 
         self.db.executescript('''
             PRAGMA journal_mode=WAL;
@@ -149,12 +156,63 @@ class State:
             "SELECT value FROM settings WHERE key='identity'").fetchone()
         if existing and existing[0] != identity:
             self.db.close()
-            raise ValueError('Состояние принадлежит другому API/пользователю; '
-                             'укажите другой state_dir.')
+            raise ValueError('База в state_dir от другого пользователя или '
+                             'другого адреса Keepers API: Укажите другой '
+                             'state_dir.')
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO settings VALUES ('identity',?)", (identity,))
         self.migrated_v172 = self._migrate_v172()
         self.upgraded_v173 = self._migrate_v173()
+
+    @staticmethod
+    def has_any_flag(directory: Path, keys: tuple[str, ...]) -> bool | None:
+        """Есть ли в базе (без блокировки, только чтение) хоть одна из
+        отметок keys. False — базы нет или отметок нет; None — базу не
+        удалось прочитать."""
+        path = directory / 'state.sqlite'
+        if not path.exists():
+            return False
+        try:
+            conn = sqlite3.connect(path.resolve().as_uri() + '?mode=ro',
+                                   uri=True, timeout=30)
+        except sqlite3.Error:
+            return None
+        try:
+            ph = ','.join('?' * len(keys))
+            return conn.execute(f'SELECT 1 FROM settings WHERE key IN ({ph})',
+                                keys).fetchone() is not None
+        except sqlite3.Error as exc:
+            # Нет таблицы settings — база из самых старых версий.
+            return False if 'no such table' in str(exc) else None
+        finally:
+            conn.close()
+
+    def _pending_upgrades(self) -> list[str]:
+        """Какие разовые обновления базы сделает этот запуск: версии hashd,
+        для которых они нужны (['v1.7.2', 'v1.7.3']). Пусто — база новая или
+        уже обновлена. Только чтение."""
+        db = self.db
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                          "AND name='torrents'").fetchone():
+            return []
+        cols = {r[1] for r in db.execute('PRAGMA table_info(torrents)')}
+        versions: list[str] = []
+        if not {'piece_checked_at', 'piece_length', 'pieces_blob',
+                'client_id', 'redownload_at'} <= cols:
+            versions.append('v1.7.1')
+        if any(c not in cols for c, _ddl in self._V172_COLUMNS):
+            versions.append('v1.7.2')
+        try:
+            flagged = db.execute('SELECT 1 FROM settings WHERE key=?',
+                                 (self.V173_CHECKED_OK_KEY,)).fetchone()
+        except sqlite3.OperationalError:
+            flagged = None
+        index = db.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
+                           "AND name='torrents_gone'").fetchone()
+        if (any(c not in cols for c, _ddl in self._V173_COLUMNS)
+                or not flagged or not index):
+            versions.append('v1.7.3')
+        return versions
 
     # Колонки v1.7.2: учёт проблем, попыток, Verified и перекачки.
     #   problem        — причина проблемы ('' — нет), см. PROBLEM_TEXT
@@ -323,11 +381,6 @@ class State:
         return self._read_conn().execute(
             'SELECT count(*) FROM results WHERE accepted=0').fetchone()[0]
 
-    def broken_count(self) -> int:
-        return self._read_conn().execute(
-            "SELECT count(*) FROM torrents WHERE status='broken' "
-            "AND gone_at=0").fetchone()[0]
-
     def broken_split(self) -> tuple[int, int, float]:
         """Для экрана: (проблемные без идущей перекачки, идущие
         перекачки, самое долгое «без движения» среди перекачек, секунды)."""
@@ -343,12 +396,6 @@ class State:
         return self._read_conn().execute(
             "SELECT count(*) FROM torrents WHERE status='recheck' "
             "AND gone_at=0").fetchone()[0]
-
-    def is_broken(self, info_hash: str) -> bool:
-        row = self._read_conn().execute(
-            "SELECT 1 FROM torrents WHERE info_hash=? AND status='broken'",
-            (info_hash,)).fetchone()
-        return row is not None
 
     def torrent_status(self, info_hash: str) -> str:
         row = self._read_conn().execute(
@@ -367,13 +414,6 @@ class State:
         except (TypeError, ValueError):
             return 0.0
 
-    def fully_accepted(self, info_hash: str) -> bool:
-        row = self._read_conn().execute(
-            'SELECT count(*), coalesce(sum(accepted), 0) '
-            'FROM results WHERE info_hash=?', (info_hash,)).fetchone()
-        total, accepted = row[0], row[1]
-        return total > 0 and total == accepted
-
     def torrents_by_status(self, *statuses: str) -> list[str]:
         if not statuses:
             return []
@@ -383,11 +423,12 @@ class State:
             statuses).fetchall()]
 
     def torrents_with_redownload(self) -> list[sqlite3.Row]:
-        """Идущие перекачки (и брошенные из-за 5 дней без движения:
-        за ними тоже следим — сдвинулись или докачались)."""
+        """Идущие перекачки (и брошенные из-за redownload_stall_days без
+        движения: за ними тоже следим — сдвинулись, докачались или срок
+        увеличен)."""
         return self._read_conn().execute(
-            "SELECT info_hash, stall_mark, stall_run, stall_seen, gave_up, "
-            "redl_stop FROM torrents WHERE redl_active=1 "
+            "SELECT info_hash, client_id, problem, stall_mark, stall_run, "
+            "stall_seen, gave_up, redl_stop FROM torrents WHERE redl_active=1 "
             "AND gone_at=0").fetchall()
 
     def load_torrent_files(self, info_hash: str) -> dict[str, dict[str, Any]] | None:
@@ -448,19 +489,6 @@ class State:
                 self.db.executemany(
                     'UPDATE torrents SET gone_at=0 WHERE info_hash=?',
                     [(h,) for h in hashes])
-
-    def save_paths(self, hashes: list[str] | set[str]) -> dict[str, str]:
-        result: dict[str, str] = {}
-        items = list(hashes)
-        conn = self._read_conn()
-        for i in range(0, len(items), 500):
-            chunk = items[i:i + 500]
-            ph = ','.join('?' * len(chunk))
-            for r in conn.execute(
-                    f'SELECT info_hash, save_path FROM torrents '
-                    f'WHERE info_hash IN ({ph})', chunk):
-                result[r[0]] = r[1] or ''
-        return result
 
     def set_save_paths(self, items: list[tuple[str, str]]) -> None:
         if not items:
@@ -669,24 +697,11 @@ class State:
                     'UPDATE torrents SET tries=tries+1 WHERE info_hash=?',
                     (info_hash,))
 
-    def promote(self, info_hash: str, verified: bool) -> bool:
-        """Раздача здорова: Verified (verified=True) и проблема снята —
-        только если она всё ещё проверена и без нового шага (основной
-        проход мог за это время найти новую проблему)."""
-        with self._lock:
-            with self.db:
-                cur = self.db.execute(
-                    "UPDATE torrents SET "
-                    "verified_at=CASE WHEN ? THEN ? ELSE verified_at END, "
-                    "problem='', problem_since=0, tries=0, gave_up=0, "
-                    "snapshot='' WHERE info_hash=? AND status='done' "
-                    "AND checked_ok=1 AND redl_active=0",
-                    (int(verified), time.time(), info_hash))
-                return cur.rowcount > 0
-
     def promote_many(self, items: list[tuple[str, bool]]) -> list[str]:
-        """promote для многих раздач одной транзакцией; возвращает те, что
-        прошли (всё ещё проверены и без нового шага)."""
+        """Раздачи здоровы: Verified (verified=True) и проблема снята —
+        только у тех, что всё ещё проверены и без нового шага (основной
+        проход мог за это время найти новую проблему). Одна транзакция;
+        возвращает прошедшие."""
         done: list[str] = []
         now = time.time()
         with self._lock:
@@ -1094,20 +1109,6 @@ class State:
                         'DELETE FROM queue WHERE info_hash=? AND api_path=?',
                         deletes)
         return new_records, delta_pending, unaccepted
-
-    def insert_result(self, info_hash: str, path: str, size: int, sha256: str) -> None:
-        with self._lock:
-            with self.db:
-                self.db.execute(
-                    'INSERT INTO results(info_hash,path,size,sha256,accepted,updated) '
-                    'VALUES (?,?,?,?,0,?) '
-                    'ON CONFLICT(info_hash,path) DO UPDATE SET '
-                    '  size=excluded.size, '
-                    '  sha256=excluded.sha256, '
-                    '  accepted=CASE WHEN results.sha256 = excluded.sha256 '
-                    '                THEN results.accepted ELSE 0 END, '
-                    '  updated=excluded.updated',
-                    (info_hash, path, size, sha256, time.time()))
 
     def mark_results_accepted(self, items: list[tuple[str, str, str]]) -> int:
         if not items:

@@ -66,11 +66,10 @@ RECHECK_GRACE_SECONDS = 30.0
 # обнаружениями (после перезапуска hashd — с последней проверки) —
 # проблема места (диск, права, клиент), а не раздач.
 MASS_ERRORED_MIN = 10
-# Перекачка без движения: 5 дней, пока раздача качает (остановленная
-# не считается). За одно наблюдение засчитывается не больше
-# STALL_STEP_MAX_SECONDS (и не больше двух интервалов наблюдения), чтобы
-# время, когда hashd не работал, не считалось.
-STALL_LIMIT_SECONDS = 5 * 24 * 3600
+# Перекачка без движения: redownload_stall_days дней, пока раздача качает
+# (остановленная не считается). За одно наблюдение засчитывается не
+# больше STALL_STEP_MAX_SECONDS, чтобы время, когда hashd не работал, не
+# считалось.
 STALL_STEP_MAX_SECONDS = 2 * 3600
 
 # Раздача ждёт своё место (диск, папку, файлы): без перепроверки, пока
@@ -82,27 +81,36 @@ GONE_KEEP_DAYS = 14
 
 # Причины проблем — для waiting.log.
 PROBLEM_TEXT = {
-    'errored': 'ошибка в qBittorrent',
-    'still_errored': 'ошибка в qBittorrent осталась после перепроверки',
-    'no_place': 'нет диска или папки раздачи — ждём',
-    'place': 'много раздач этого места в ошибке разом — ждём',
-    'no_files': 'файлов раздачи нет на диске — ждём',
-    'below_100': 'полная раздача стала неполной',
-    'tag': 'метка проблемы',
+    'errored': 'Ошибка в qBittorrent',
+    'still_errored': 'Ошибка в qBittorrent осталась после перепроверки',
+    'no_place': 'Нет диска или папки раздачи — Ждём, когда обнаружатся',
+    'place': 'Много раздач этого диска или клиента разом ушли в ошибку — Ждём',
+    'no_files': 'Файлов раздачи нет на диске — Ждём, когда вернутся',
+    'below_100': 'Была скачана полностью, теперь неполная',
+    'tag': 'Стоит метка проблемы, а в базе проблемы нет',
     'plan_error': 'qBittorrent не отдал список файлов',
-    'broken_all': 'ни один файл не совпал с торрентом',
-    'size_mismatch': 'размер файлов не совпадает',
-    'waiting': 'файлы не найдены',
-    'waiting_after_recheck': 'файлы не найдены после перепроверки',
-    'file_fatal': 'файл не найден, короче или изменён',
-    'piece_mismatch': 'битые куски',
-    'no_root': 'нет папки раздачи',
-    'recheck_fail': 'перепроверка нашла битые куски',
-    'redownload': 'перекачка',
-    'redownload_stalled': 'перекачка 5 дней работы без движения',
-    'redownloaded': 'перекачана — ждёт полной проверки hashd',
-    'broken': 'битая раздача',
-    'recheck': 'ждёт перепроверки',
+    'broken_all': 'Ни один файл не совпал с торрентом',
+    'size_mismatch': 'Размер файлов не совпадает',
+    'waiting': 'Файлы не найдены',
+    'waiting_after_recheck': 'Файлы не найдены после перепроверки',
+    'file_fatal': 'Файл не найден, изменился или размер не совпадает',
+    'piece_mismatch': 'Битые куски',
+    'no_root': 'Нет папки раздачи',
+    'recheck_fail': 'Перепроверка нашла битые куски',
+    'redownload': 'Перекачивается',
+    # {limit} — redownload_stall_days («5 д»).
+    'redownload_stalled': 'Перекачка стоит {limit}, пока раздача запущена',
+    'redownloaded': 'Перекачана — Ждёт полной проверки hashd',
+    'broken': 'Битая раздача',
+    'recheck': 'Ждёт перепроверки',
+}
+
+# Почему полная проверка hashd невозможна (причина из
+# analyze_piece_check_feasibility) — для hashd.log.
+SKIP_REASON_TEXT = {
+    'no_info': 'В .torrent нет раздела info',
+    'real_duplicate_paths': 'В .torrent повторяются пути файлов',
+    'no_pieces': 'В .torrent нет хэшей кусков',
 }
 
 RUTRACKER_PATTERN = re.compile(r'rutracker|t-ru', re.IGNORECASE)
@@ -137,12 +145,14 @@ def lower_priority() -> None:
                 subprocess.run([ionice, '-c', '3', '-p', str(os.getpid())],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
     except (OSError, subprocess.SubprocessError):
-        log.warning('Не удалось понизить приоритет ОС; ограничение скорости чтения действует.')
+        log.warning('Не удалось понизить приоритет hashd в системе. '
+                    'Ограничение скорости чтения дисков при этом работает.')
 
 
 class Step:
-    """Шаг с известным числом элементов: на экране полоса + ETA, в конце —
-    строка в hashd.log (сколько и за сколько). Пустой шаг не виден."""
+    """Шаг с известным числом элементов: на экране полоса + ETA; в hashd.log
+    строка в начале (сколько впереди) и в конце (сколько и за сколько).
+    Пустой шаг не виден."""
 
     def __init__(self, live: HashLive, title: str, total: int,
                  unit: str = '') -> None:
@@ -151,10 +161,17 @@ class Step:
         self.start = time.monotonic()
         self._shown = 0.0
 
+    def _counted(self, n: int) -> str:
+        unit = f'{self.unit[:1].upper()}{self.unit[1:]} ' if self.unit else ''
+        return f'{unit}{format_count(n)}'
+
     def __enter__(self) -> 'Step':
         if self.total > 0:
+            self.start = time.monotonic()
             self.live.set_step(self.title, 0, self.total, self.start,
                                self.unit)
+            log.info('%s: %s…', self.title, self._counted(self.total),
+                     extra={'file_only': True})
         return self
 
     def advance(self, n: int = 1) -> None:
@@ -170,17 +187,16 @@ class Step:
         if self.total > 0:
             self.live.clear_step()
             if exc_type is None:
-                log.info('%s: %s%s за %s.', self.title,
-                         format_count(self.done),
-                         f' {self.unit}' if self.unit else '',
+                log.info('%s: %s за %s.', self.title,
+                         self._counted(self.done),
                          format_span(time.monotonic() - self.start),
                          extra={'file_only': True})
         return False
 
 
 class Timed:
-    """Шаг одним запросом (полосы нет): строка в начале и строка в конце —
-    что получилось и за сколько."""
+    """Шаг одним запросом (полосы нет): строка в начале, на экране — время
+    работы шага, строка в конце — что получилось и за сколько."""
 
     def __init__(self, live: HashLive, title: str) -> None:
         self.live, self.title = live, title
@@ -189,15 +205,16 @@ class Timed:
 
     def __enter__(self) -> 'Timed':
         self.start = time.monotonic()
-        self.live.set_header(f'{self.title}…')
+        self.live.set_header(f'{self.title}…', since=self.start)
         log.info('%s…', self.title)
         return self
 
     def __exit__(self, exc_type, *_exc) -> bool:
+        self.live.stop_header_clock()
         if exc_type is None:
             took = format_span(time.monotonic() - self.start)
             log.info('%s: %s.', self.title,
-                     f'{self.result}, {took}' if self.result else took)
+                     f'{self.result} — {took}' if self.result else took)
         return False
 
 
@@ -215,7 +232,7 @@ class Hasher:
         self.stop = stop or threading.Event()
         self._pass_wakeup = threading.Event()
         self.api = Http(config.api_url, config.api_timeout, str(config.user_id),
-                        config.api_key, config.proxy.as_dict(), retries=0)
+                        config.api_key, config.proxy.as_dict())
         self.clients = {c.id: self._make_client(c) for c in config.clients}
         self._webtlo_error = ''
         self.live = HashLive(console)
@@ -271,6 +288,11 @@ class Hasher:
         self._c_hashed = 0
         self._c_uploaded = 0
         self._c_pending = 0
+        # Этот проход: раздач прочитано, хэшей посчитано, принято Keepers
+        # API (для строки «Проход завершён»).
+        self._pass_read = 0
+        self._pass_hashes = 0
+        self._pass_sent = 0
         self._last_refresh_ts = 0.0
         self._cached_queue_files = 0
         self._cached_broken = 0
@@ -376,7 +398,7 @@ class Hasher:
         client = self.clients.get(client_id)
         if client is not None:
             return client.config.label
-        return f'WebTLO {client_id} (нет в settings.ini)'
+        return f'Клиент WebTLO №{client_id} (Нет в settings.ini)'
 
     def _story(self, h: str, event: str, t: Torrent | None = None,
                **fields) -> None:
@@ -528,7 +550,8 @@ class Hasher:
                 a, r, e = self._reconcile_client(cid, items, progress)
                 added, removed, errors = added + a, removed + r, errors + e
         if added or removed or errors:
-            log.info('Метки: +%d, −%d, ошибок %d.', added, removed, errors)
+            log.info('Метки: Поставлено %d · Снято %d · Ошибок %d.',
+                     added, removed, errors)
 
     def _reconcile_client(self, cid: int, items: dict[str, Torrent],
                           progress: Step) -> tuple[int, int, int]:
@@ -543,7 +566,9 @@ class Hasher:
                     rows = client.torrents_raw(
                         [items[h].client_hash for h in chunk])
                 except RequestError as exc:
-                    log.debug('[метки] %s: %s', client.config.label, exc)
+                    log.debug('Метки · %s: Не удалось прочитать раздачи из '
+                              'клиента (%s) — Повторим в следующий проход.',
+                              client.config.label, exc)
                     continue
                 fresh: dict[str, Torrent] = {}
                 for row in rows:
@@ -576,10 +601,11 @@ class Hasher:
                                 removed += n
                         except RequestError as exc:
                             errors += 1
-                            log.warning('[метки] %s: %s %s: %s',
+                            log.warning('Метки · %s: Не удалось %s %s: %s',
                                         client.config.label,
-                                        'добавить' if add else 'снять',
-                                        list(tags), exc)
+                                        'поставить' if add else 'снять',
+                                        ', '.join(f'«{x}»' for x in tags),
+                                        exc)
         return added, removed, errors
 
     def _reconcile_all(self) -> None:
@@ -588,9 +614,9 @@ class Hasher:
         with self._found_lock:
             present = list(self._present.items())
             client_errors = set(self._client_errors)
-        with Timed(self.live, 'Метки: чтение базы') as timed:
+        with Timed(self.live, 'Чтение базы для меток') as timed:
             recs = {r['info_hash']: r for r in self.state.all_records()}
-            timed.result = f'{format_count(len(recs))} записей'
+            timed.result = f'Раздач {format_count(len(recs))}'
         need: set[str] = set()
         for h, copies in present:
             want, drop = self._stage_tags(self._stage(recs.get(h)))
@@ -601,7 +627,7 @@ class Hasher:
                 if (want - actual) or (drop & actual):
                     need.add(h)
         if need:
-            self._reconcile_tags(need, step='Метки')
+            self._reconcile_tags(need, step='Исправление меток')
 
     TAGS_CLIENT_KEY = 'tags_v173_client_{}'
 
@@ -651,7 +677,7 @@ class Hasher:
             for t in copies:
                 if t.client_id in wanted:
                     by_client.setdefault(t.client_id, []).append(t)
-        with Step(self.live, 'Метки v1.7.1 → новые имена', len(todo),
+        with Step(self.live, 'Переименование меток v1.7.1', len(todo),
                   'клиентов') as step:
             for cid in todo:
                 self._upgrade_one_client(cid, by_client.get(cid, []),
@@ -685,8 +711,14 @@ class Hasher:
                     dropped += len(chs)
             except RequestError as exc:
                 ok = False
-                log.warning('[%s] метка «%s»%s: %s', label, old,
-                            f' → «{new}»' if new else ' (снять)', exc)
+                if new:
+                    log.warning('[%s] Не удалось переименовать метку «%s» в '
+                                '«%s»: %s — Повторим в следующий проход.',
+                                label, old, new, exc)
+                else:
+                    log.warning('[%s] Не удалось снять метку «%s»: %s — '
+                                'Повторим в следующий проход.',
+                                label, old, exc)
         deleted: list[str] = []
         if ok:
             try:
@@ -704,20 +736,23 @@ class Hasher:
                     client.delete_tags(deleted)
             except RequestError as exc:
                 ok = False
-                log.warning('[%s] список меток: %s', label, exc)
+                log.warning('[%s] Не удалось убрать старые метки из списка '
+                            'меток клиента: %s — Повторим в следующий проход.',
+                            label, exc)
         if not ok:
             return  # снова в следующий проход
         self.state.set_flag(self.TAGS_CLIENT_KEY.format(cid))
         if renamed or dropped or deleted:
             parts = []
             if renamed:
-                parts.append(f'переименованы у {renamed} раздач')
+                parts.append(f'Переименованы у раздач {renamed}')
             if dropped:
-                parts.append(f'redownloaded снята с {dropped} раздач')
+                parts.append('Старая метка redownloaded снята у раздач '
+                             f'{dropped}')
             if deleted:
-                parts.append('из списка меток удалены: '
+                parts.append('Удалены из списка меток: '
                              + ', '.join(f'«{x}»' for x in sorted(deleted)))
-            log.info('[%s] метки v1.7.1: %s.', label, '; '.join(parts))
+            log.info('[%s] Метки v1.7.1: %s.', label, ' · '.join(parts))
 
     # Фоновый поток не ставит Verified большими партиями: их ставит
     # основной проход, с полосой на экране.
@@ -746,8 +781,8 @@ class Hasher:
                 items.append((h, r['verified_at'] == 0))
                 info[h] = (t, r['problem'])
             promoted: list[str] = []
-            with Step(self.live, 'Verified', 0 if background else len(items),
-                      'раздач') as step:
+            with Step(self.live, 'Отметка Verified в базе',
+                      0 if background else len(items), 'раздач') as step:
                 for i in range(0, len(items), 1000):
                     part = items[i:i + 1000]
                     promoted += self.state.promote_many(part)
@@ -755,14 +790,16 @@ class Hasher:
             if not promoted:
                 return 0
             self._reconcile_tags(hashes=set(promoted),
-                                 step='' if background else 'Verified: метки')
+                                 step='' if background
+                                 else 'Установка меток Verified')
             for h in promoted:
                 t, problem = info[h]
                 if problem:
                     redownloaded = problem == 'redownloaded'
-                    log.info('Раздача «%s» (%s, %s) снова в порядке%s.',
+                    log.info('Раздача «%s» (%s, %s) проверена полностью — '
+                             'Снова Verified%s.',
                              t.name, self._client_label(t.client_id), h,
-                             ' (перекачана)' if redownloaded else '')
+                             ' (После перекачки)' if redownloaded else '')
                     self._story(h, 'ok', t, redownloaded=redownloaded)
             return len(promoted)
         finally:
@@ -778,14 +815,15 @@ class Hasher:
         try:
             client.resume([t.client_hash])
         except RequestError as exc:
-            log.warning('Перекачка: «%s» (%s) — start не удался: %s',
+            log.warning('Перекачка: «%s» (%s) — Не удалось запустить раздачу '
+                        'в qBittorrent: %s',
                         t.name, client.config.label, exc)
             return False
         self.state.set_redownload_at(h, time.time())
         self.state.mark_redownload_started(h, stop_after)
         self.state.add_try(h)
         self._reconcile_tags(hashes={h})
-        log.info('Перекачка: «%s» (%s, %s) — запущена',
+        log.info('Перекачка: «%s» (%s, %s) — Запущена.',
                  t.name, client.config.label, h)
         self._story(h, 'redownload_started', t, stop_after=stop_after)
         return True
@@ -815,18 +853,21 @@ class Hasher:
             # проверку (см. _recheck_ready).
             self._note_recheck_sent(h, was_running)
             self.state.add_try(h)
-            log.info('Перепроверка: «%s» (%s, %s) — отправлена',
+            log.info('Перепроверка: «%s» (%s, %s) — Запущена в qBittorrent.',
                      t.name, client.config.label, h)
         except RequestError as exc:
-            log.warning('Перепроверка: «%s» — не удалась: %s', t.name, exc)
+            log.warning('Перепроверка: «%s» (%s) — Не удалось запустить '
+                        'в qBittorrent: %s',
+                        t.name, client.config.label, exc)
 
     def _api_wait_text(self) -> str:
         """«Keepers API не отвечает · ждём 1 ч 12 мин · повтор через 45 с»."""
         if not (self._upload_waiting_network and self._api_down_since):
             return ''
         now = time.monotonic()
-        return (f'Keepers API не отвечает · ждём '
-                f'{format_span(now - self._api_down_since)} · повтор через '
+        return (f'Keepers API не отвечает '
+                f'{format_span(now - self._api_down_since)} · Следующая '
+                f'попытка через '
                 f'{format_span(max(0.0, self._api_retry_at - now))}')
 
     def _refresh_overall(self, force: bool = False) -> None:
@@ -841,6 +882,7 @@ class Hasher:
                 broken_torrents=self._cached_broken,
                 redl_active=self._cached_redl,
                 redl_stall=self._cached_stall,
+                redl_limit=self.config.stall_limit_text,
                 recheck_pending=self._cached_recheck,
                 upload_busy=self._upload_busy,
                 upload_waiting_network=self._upload_waiting_network,
@@ -861,6 +903,7 @@ class Hasher:
             broken_torrents=self._cached_broken,
             redl_active=self._cached_redl,
             redl_stall=self._cached_stall,
+            redl_limit=self.config.stall_limit_text,
             recheck_pending=self._cached_recheck,
             upload_busy=self._upload_busy,
             upload_waiting_network=self._upload_waiting_network,
@@ -883,47 +926,35 @@ class Hasher:
     # --- Стартовая загрузка БД с прогрессом -----------------------------
 
     def _load_database(self) -> None:
+        """Старт: счётчики хэшей из базы (один запрос по всем хэшам — на
+        большой базе минуты: на экране идёт время), сброс незаконченного
+        чтения прошлого запуска."""
         with Timed(self.live, 'Загрузка базы данных') as timed:
-            self._load_database_inner()
-            timed.result = (f'{format_count(self._c_hashed)} хэшей, '
-                            f'{format_count(self._c_pending)} ждут отправки')
-
-    def _load_database_inner(self) -> None:
-
-        self.live.set_loading('Чтение счётчиков', 0, 3)
-        hashed, uploaded, pending = self.state.counts()
-        self._c_hashed = hashed
-        self._c_uploaded = uploaded
-        self._c_pending = pending
-        self.live.set_loading('Чтение счётчиков', 1, 3)
-
-        with self.state._lock:
-            with self.state.db:
-                qrows = self.state.db.execute('DELETE FROM queue').rowcount
-        self.live.set_loading('Очистка queue', 2, 3)
-
-        with self.state._lock:
-            with self.state.db:
-                planned = self.state.db.execute(
-                    "UPDATE torrents SET status='parsed' "
-                    "WHERE status='planned'").rowcount
-        self.live.set_loading('Возврат planned', 3, 3)
-        repaired = self.state.repair_unverified_recheck_ok()
-
-        log.info('Старт: %d хэшей в локальной базе (%d отправлено ранее).',
-                 hashed, uploaded)
+            hashed, uploaded, pending = self.state.counts()
+            self._c_hashed = hashed
+            self._c_uploaded = uploaded
+            self._c_pending = pending
+            with self.state._lock:
+                with self.state.db:
+                    qrows = self.state.db.execute('DELETE FROM queue').rowcount
+                    planned = self.state.db.execute(
+                        "UPDATE torrents SET status='parsed' "
+                        "WHERE status='planned'").rowcount
+            repaired = self.state.repair_unverified_recheck_ok()
+            timed.result = (f'Хэшей {format_count(hashed)} · Принято Keepers '
+                            f'API {format_count(uploaded)} · Ждут отправки '
+                            f'{format_count(pending)}')
         if pending > 0:
-            log.info('Неотправленных с прошлого запуска: %d — будут отправлены.',
-                     pending)
+            log.info('Хэшей, не отправленных с прошлого запуска: %d — Будут '
+                     'отправлены в Keepers API.', pending)
         if qrows or planned:
-            log.info('Сброс queue: %d записей, %d торрентов возвращены в parsed.',
-                     qrows, planned)
+            log.info('Чтение, не законченное в прошлый раз, сброшено: Файлов '
+                     'в очереди %d · Раздач %d — Их файлы будут найдены и '
+                     'прочитаны заново.', qrows, planned)
         if repaired:
-            log.info('Ремонт базы: %d раздач, засчитанных по recheck, '
-                     'будут один раз проверены по кускам заново.',
-                     repaired)
-
-        self.live.clear_loading()
+            log.info('Исправление базы: Раздач, принятых только по '
+                     'перепроверке qBittorrent — %d. Они один раз пройдут '
+                     'полную проверку hashd.', repaired)
         self._refresh_overall(force=True)
 
     # --- Фаза 1: обнаружение --------------------------------------------
@@ -931,7 +962,7 @@ class Hasher:
     def _discover(self) -> None:
         """Все раздачи всех клиентов в любом состоянии (_present) и те,
         с которыми можно работать (_found)."""
-        self.live.set_header('Обнаружение торрентов в клиентах…')
+        self.live.set_header('Чтение списка раздач из клиентов…')
         if not self.clients:
             with self._found_lock:
                 self._present, self._found, self._client_errors = {}, {}, {}
@@ -972,7 +1003,7 @@ class Hasher:
                     if (self._down_since.pop(cid, None)
                             or self.state.get_int(f'client_down_{cid}')):
                         self.state.set_value(f'client_down_{cid}', '0')
-                        log.info('[%s] клиент снова отвечает.', label)
+                        log.info('[%s] Клиент снова отвечает.', label)
                     n_work = n_err = n_wait = n_incomplete = 0
                     for t in items:
                         present.setdefault(t.info_hash, []).append(t)
@@ -985,13 +1016,13 @@ class Hasher:
                             n_wait += 1
                         else:
                             n_incomplete += 1
-                    parts = [f'в работе {n_work}']
+                    parts = [f'В работе {n_work}']
                     if n_incomplete:
-                        parts.append(f'неполных {n_incomplete}')
+                        parts.append(f'Неполных {n_incomplete}')
                     if n_err:
-                        parts.append(f'с ошибкой {n_err}')
+                        parts.append(f'С ошибкой {n_err}')
                     if n_wait:
-                        parts.append(f'проверяются или переносятся {n_wait}')
+                        parts.append(f'Проверяются или переносятся {n_wait}')
                     totals['work'] += n_work
                     totals['incomplete'] += n_incomplete
                     totals['err'] += n_err
@@ -999,7 +1030,7 @@ class Hasher:
                     # Строка клиента — при первом проходе и когда числа
                     # изменились; на экране — только если есть раздачи с
                     # ошибкой, полный список — в hashd.log.
-                    line = f'{len(items)} торрентов: {", ".join(parts)}'
+                    line = f'Раздач {len(items)}: {" · ".join(parts)}'
                     if self._client_lines.get(cid) != line:
                         self._client_lines[cid] = line
                         log.info('[%s] %s.', label, line,
@@ -1009,33 +1040,33 @@ class Hasher:
         if client_errors and len(client_errors) == len(self.clients):
             with self._found_lock:
                 self._client_errors = client_errors
-            raise RequestError('Все настроенные клиенты недоступны.')
+            raise RequestError('Ни один клиент qBittorrent не отвечает.')
 
         with self._found_lock:
             self._present = present
             self._found = found
             self._client_errors = client_errors
-        parts = [f'в работе {totals["work"]}']
+        parts = [f'В работе {totals["work"]}']
         if totals['incomplete']:
-            parts.append(f'неполных {totals["incomplete"]}')
+            parts.append(f'Неполных {totals["incomplete"]}')
         if totals['err']:
-            parts.append(f'с ошибкой {totals["err"]}')
+            parts.append(f'С ошибкой {totals["err"]}')
         if totals['wait']:
-            parts.append(f'проверяются или переносятся {totals["wait"]}')
-        log.info('Клиенты %d/%d · торрентов %d (уникальных %d): %s.',
+            parts.append(f'Проверяются или переносятся {totals["wait"]}')
+        log.info('Клиентов отвечает %d из %d · Раздач %d (Без повторов %d) '
+                 '· %s.',
                  n_clients - len(client_errors), n_clients, seen,
-                 len(present), ', '.join(parts))
+                 len(present), ' · '.join(parts))
         if seen and seen != self._discover_goal and not client_errors:
             self._discover_goal = seen
             self.state.set_value('discover_total', str(seen))
 
     def _make_client(self, c) -> TorrentClient:
         return TorrentClient(c, self.config.client_requests_per_second,
-                             self.config.client_retry_backoff,
                              max_pool_size=max(
                                  16, self.config.plan_concurrency or 32))
 
-    # --- Клиенты следуют за WebTLO ---------------------------------------
+    # --- Клиенты из config.ini WebTLO ------------------------------------
 
     CLIENT_IDS_KEY = 'v173_client_ids'
 
@@ -1055,8 +1086,8 @@ class Hasher:
         except (OSError, ValueError, configparser.Error) as exc:
             if self._webtlo_error != str(exc):
                 self._webtlo_error = str(exc)
-                log.warning('config.ini WebTLO не прочитан (%s): клиенты '
-                            'hashd без изменений.', exc)
+                log.warning('Не удалось прочитать config.ini WebTLO (%s): '
+                            'Список клиентов hashd оставлен как был.', exc)
             return
         self._webtlo_error = ''
         if not fresh:
@@ -1094,21 +1125,23 @@ class Hasher:
                 if cid not in fresh:
                     d.pop(cid, None)
         if first and ch.remap:
-            log.info('Клиенты hashd пронумерованы по id WebTLO: изменено '
-                     '%d номеров (раздач в базе: %d; path-map и root — '
-                     'тоже).', len(ch.remap), moved)
+            log.info('Номера клиентов hashd теперь как в WebTLO: Изменено '
+                     'номеров %d (Раздач в базе %d · path-map и root '
+                     'обновлены тоже).', len(ch.remap), moved)
         for c in ch.added:
-            log.info('[%s] новый клиент в WebTLO — добавлен в hashd.',
+            log.info('[%s] Новый клиент в WebTLO — Добавлен в hashd.',
                      c.label)
         for c, what in ch.changed:
-            log.info('[%s] изменён в WebTLO (%s) — настройки hashd '
-                     'обновлены.', c.label, ', '.join(what))
+            what_text = ', '.join(what)
+            log.info('[%s] Клиент изменён в WebTLO (%s) — Настройки hashd '
+                     'обновлены.', c.label,
+                     what_text[:1].upper() + what_text[1:])
         for c in ch.removed:
-            log.warning('[%s] убран из WebTLO — убран и из hashd. Его '
-                        'раздачи, найденные в других клиентах, переходят '
-                        'туда; остальные хранятся %d дней.', c.label,
-                        GONE_KEEP_DAYS)
-        log.info('settings.ini: клиенты обновлены по config.ini WebTLO.')
+            log.warning('[%s] Клиент убран из WebTLO — Убран и из hashd. Его '
+                        'раздачи, которые есть в других клиентах, теперь '
+                        'числятся там. Остальные хранятся в базе %d дней.',
+                        c.label, GONE_KEEP_DAYS)
+        log.info('Клиенты обновлены из config.ini')
 
     # Клиент в списке, но не отвечает: его раздачи не трогаем, пробуем
     # каждый проход; на экране — когда перестал отвечать и раз в сутки.
@@ -1127,18 +1160,19 @@ class Hasher:
             self._down_since[cid] = now
             self._down_warned[cid] = now
             self.state.set_value(f'client_down_{cid}', str(int(now)))
-            log.warning('[%s] клиент не отвечает: %s. Его раздачи не трогаем, '
-                        'пробуем каждый проход.', label, err)
+            log.warning('[%s] Клиент не отвечает (%s). Его раздачи hashd не '
+                        'трогает и пробует подключиться каждый проход.',
+                        label, err)
             return
         if now - self._down_warned.get(cid, since) >= \
                 self.CLIENT_DOWN_WARN_SECONDS:
             self._down_warned[cid] = now
-            log.warning('[%s] клиент не отвечает уже %s: %s. Проверьте его '
-                        'или уберите из WebTLO — тогда hashd уберёт его и '
+            log.warning('[%s] Клиент не отвечает уже %s (%s). Проверьте его '
+                        'или уберите из WebTLO — Тогда hashd уберёт его и '
                         'из своих настроек.', label,
                         format_span(now - since), err)
         else:
-            log.debug('[%s] клиент не отвечает: %s', label, err)
+            log.debug('[%s] Клиент не отвечает: %s', label, err)
 
     def _refresh_copy(self, t: Torrent) -> None:
         """Свежее состояние раздачи (после перепроверки или перекачки) —
@@ -1163,7 +1197,7 @@ class Hasher:
     def _reset_completed_partial(self) -> list[str]:
         reset: list[str] = []
         done = self.state.torrents_by_status('done')
-        step = Step(self.live, 'Проверка докачанных', len(done), 'раздач')
+        step = Step(self.live, 'Поиск докачанных раздач', len(done), 'раздач')
         with step:
             for h in done:
                 step.advance()
@@ -1171,8 +1205,8 @@ class Hasher:
                     self.state.reset_partial_to_parsed(h)
                     reset.append(h)
         if reset:
-            log.info('Докачано (partial → full): %d торрентов на piece-check.',
-                     len(reset))
+            log.info('Докачались раздачи, прочитанные неполными: %d — Будут '
+                     'прочитаны заново с полной проверкой hashd.', len(reset))
         return reset
 
     def _partial_done(self, h: str) -> bool:
@@ -1195,10 +1229,11 @@ class Hasher:
         быстрая проверка файлов, хэши на месте); потом удаляется. Раздачи
         недоступного клиента не трогаются."""
         if self._client_errors:
-            log.info('Синхронизация: недоступны %s; их торренты не трогаем.',
+            log.info('Обновление списка раздач: Не отвечают %s — Их раздачи '
+                     'не трогаем.',
                      ', '.join(self._client_label(c)
                                for c in sorted(self._client_errors)))
-        with Timed(self.live, 'Синхронизация базы') as timed:
+        with Timed(self.live, 'Обновление списка раздач') as timed:
             timed.result = self._sync_db_inner()
 
     def _sync_db_inner(self) -> str:
@@ -1262,14 +1297,15 @@ class Hasher:
         for h, cid in newly_gone:
             self._file_buffer.pop(h, None)
             self.state.mark_gone(h)
-            log.info('Торрент %s нет ни в одном клиенте (был в %s): запись и '
+            log.info('Раздачи %s нет ни в одном клиенте (Была в %s): Запись и '
                      'хэши хранятся %d дней.', h, self._client_label(cid),
                      GONE_KEEP_DAYS, extra={'file_only': True})
             self._story(h, 'gone_from_client', None,
                         keep_days=GONE_KEEP_DAYS)
         for h in expired:
-            log.info('Торрент %s: %d дней ни в одном клиенте — удалён из '
-                     'базы.', h, GONE_KEEP_DAYS, extra={'file_only': True})
+            log.info('Раздача %s: %d дней нет ни в одном клиенте — Удалена '
+                     'из базы вместе с хэшами.', h, GONE_KEEP_DAYS,
+                     extra={'file_only': True})
             self._story(h, 'deleted_after_gone', None)
             results_n, accepted_n, _q_n, _wb = self.state.delete_torrent(h)
             self._c_hashed -= results_n
@@ -1286,10 +1322,10 @@ class Hasher:
         for h, cid, redownloading in forgotten:
             self.state.add_forgotten(h, cid, redownloading)
             t = self._copy(h)
-            log.info('Торрент %s «%s» (%s): метка hashd без записи в базе — '
-                     'запись восстановлена%s.', h, t.name if t else '?',
-                     self._client_label(cid),
-                     ', перекачка' if redownloading else '')
+            log.info('Раздача «%s» (%s, %s): Метка hashd есть, а записи в '
+                     'базе нет — Запись восстановлена%s.',
+                     t.name if t else '?', self._client_label(cid), h,
+                     ' · Перекачка продолжается' if redownloading else '')
             self._story(h, 'record_restored', t,
                         redownloading=redownloading)
         if to_update:
@@ -1299,27 +1335,23 @@ class Hasher:
             parts = [f'{self._client_label(c)}: {n}'
                      for c, n in sorted(protected_by_client.items())]
             if protected_unknown:
-                parts.append(f'без client_id: {protected_unknown}')
+                parts.append(f'Клиент неизвестен: {protected_unknown}')
             total = sum(protected_by_client.values()) + protected_unknown
-            log.info('Синхронизация: %d торрентов недоступных клиентов не '
-                     'трогаем: %s.', total, ', '.join(parts))
+            log.info('Обновление списка раздач: Не трогаем раздачи клиентов, '
+                     'которые не отвечают — %d: %s.', total, ', '.join(parts))
 
-        parts = []
-        if new_hashes:
-            parts.append(f'+{len(new_hashes)} новых')
+        # Всегда три числа: новые, пропавшие (хранятся GONE_KEEP_DAYS
+        # дней), вернувшиеся; остальное — когда было.
+        parts = [f'Новых {len(new_hashes)}', f'Пропало {len(newly_gone)}',
+                 f'Вернулось {len(back)}']
         if forgotten:
-            parts.append(f'+{len(forgotten)} восстановлено по меткам')
-        if back:
-            parts.append(f'{len(back)} вернулись в клиенты')
+            parts.append(f'Восстановлено по меткам {len(forgotten)}')
         if to_update:
-            parts.append(f'{len(to_update)} перешли в другой клиент')
-        if newly_gone:
-            parts.append(f'{len(newly_gone)} нет ни в одном клиенте '
-                         f'(хранятся {GONE_KEEP_DAYS} дней)')
+            parts.append(f'Перешли в другой клиент {len(to_update)}')
         if expired:
-            parts.append(f'-{len(expired)} удалено (прошло '
-                         f'{GONE_KEEP_DAYS} дней)')
-        return ', '.join(parts) or 'без изменений'
+            parts.append(f'Удалено {len(expired)} (Пропали больше '
+                         f'{GONE_KEEP_DAYS} дней назад)')
+        return ' · '.join(parts)
 
     # --- Проблемы, которые видны по состоянию в qBittorrent --------------
 
@@ -1351,7 +1383,7 @@ class Hasher:
         if not hashes:
             self._last_states = {}
             return
-        with Step(self.live, 'Проверка состояния раздач', len(hashes),
+        with Step(self.live, 'Поиск проблемных раздач', len(hashes),
                   'раздач') as step:
             self._scan_problems_inner(hashes, step)
 
@@ -1423,8 +1455,9 @@ class Hasher:
                     continue
                 self.state.clear_problem(h)
                 self._reconcile_tags(hashes={h})
-                log.info('Торрент %s «%s» (%s): снова в обычном состоянии.',
-                         h, t.name, self._client_label(t.client_id))
+                log.info('Раздача «%s» (%s, %s): Файлы на месте, ошибки нет '
+                         '— Проблема снята.',
+                         t.name, self._client_label(t.client_id), h)
                 self._story(h, 'back_to_normal', t, state=t.state)
                 continue
 
@@ -1434,9 +1467,9 @@ class Hasher:
                 # hashd сейчас, не через broken_recheck_hours.
                 self.state.retry_to_parsed(h)
                 self._reconcile_tags(hashes={h})
-                log.info('Торрент %s «%s» (%s): ошибки больше нет — полная '
-                         'проверка.', h, t.name,
-                         self._client_label(t.client_id))
+                log.info('Раздача «%s» (%s, %s): Ошибки в qBittorrent больше '
+                         'нет — Будет полная проверка hashd.', t.name,
+                         self._client_label(t.client_id), h)
                 self._story(h, 'back_to_normal', t, state=t.state,
                             next='hashd_check')
                 continue
@@ -1491,12 +1524,14 @@ class Hasher:
                 continue  # те же раздачи уже в другой группе
             mass.update(members)
             where = (self._client_label(key) if kind == 'клиент' else key)
-            log.warning('%d раздач (%s %s) ушли в ошибку разом — похоже на '
-                        'проблему диска или клиента; перепроверок нет. %s '
-                        'hashd проверит их файлы на диске: все на месте — '
-                        'перепроверка в qBittorrent по одной на диск; нет — '
-                        'ждём дальше.', len(members), kind, where,
-                        self._next_pass_text().capitalize())
+            next_pass = self._next_pass_text()
+            log.warning('Разом ушли в ошибку раздач %d (%s %s) — Похоже, дело '
+                        'в диске или клиенте, а не в раздачах. Перепроверку '
+                        'не запускаем. %s hashd посмотрит их файлы: Все на '
+                        'месте — Перепроверка в qBittorrent, по одной раздаче '
+                        'на диск · Нет — Ждём дальше.', len(members),
+                        kind[:1].upper() + kind[1:], where,
+                        next_pass[:1].upper() + next_pass[1:])
             for h in fresh:
                 t = self._copy(h)
                 self.state.set_problem(h, 'place', gave_up=True,
@@ -1546,14 +1581,14 @@ class Hasher:
                     continue
                 bad += 1
                 self._place_wait(h, t, rec, back, waiting)
-        log.info('Перенос или возврат в клиент: %d раздач, файлы на месте у '
-                 '%d%s.', len(moved), len(moved) - bad,
-                 f', ждут файлы {bad} (waiting.log)' if bad else '')
+        log.info('Раздачи, сменившие папку или вернувшиеся в клиент: %d · '
+                 'Файлы на месте у %d%s.', len(moved), len(moved) - bad,
+                 f' · Ждут файлы {bad} (Список — waiting.log)' if bad else '')
 
     def _next_pass_text(self) -> str:
         if self.config.once:
             return 'при следующем запуске'
-        return f'на следующем проходе (через {self.config.rescan_minutes:g} мин)'
+        return f'в следующий проход (Через {self.config.rescan_minutes:g} мин)'
 
     def _place_files(self, t: Torrent) -> tuple[int, int, str] | None:
         """Файлы раздачи на диске: (нет или не того размера, всего, первый
@@ -1601,8 +1636,8 @@ class Hasher:
         self.state.set_problem(h, reason, gave_up=True,
                                snapshot=self._snapshot(t))
         self._reconcile_tags(hashes={h})
-        log.warning('Перепроверка: «%s» (%s) — файлы снова пропали, '
-                    'перепроверка отменена; ждём.', t.name,
+        log.warning('Перепроверка: «%s» (%s) — Файлы снова пропали, '
+                    'перепроверка отменена. Ждём, когда вернутся.', t.name,
                     self._client_label(t.client_id))
         self._story(h, 'waiting_for_place', t, state=t.state,
                     save_path=t.save_path, again=True)
@@ -1632,17 +1667,17 @@ class Hasher:
             self._story(h, 'waiting_for_place', t, state=t.state,
                         save_path=t.save_path, missing=missing, files=total)
         self._place_detail[h] = (
-            f'нет {missing} из {total} файлов, например {first}' if folder
-            and total else f'нет папки {t.save_path}')
+            f'Нет файлов: {missing} из {total} · Например: {first}' if folder
+            and total else f'Нет папки: {t.save_path}')
         waiting.setdefault(t.client_id, []).append((t, folder, missing, total))
 
     def _place_report(self, back: dict, waiting: dict) -> None:
         """Одно предупреждение на клиент: файлы вернулись (перепроверка)
         или всё ещё нет (ждём, что дальше)."""
         for cid, items in sorted(back.items()):
-            log.warning('[%s] %d раздач: все файлы снова на месте — '
-                        'перепроверка в qBittorrent, по одной на диск.',
-                        self._client_label(cid), len(items))
+            log.warning('[%s] Все файлы снова на месте у раздач: %d — '
+                        'Перепроверка в qBittorrent, по одной раздаче на '
+                        'диск.', self._client_label(cid), len(items))
             for h, t in items:
                 # Всегда через _phase_recheck (по одной на диск), и там
                 # файлы смотрятся ещё раз перед самой перепроверкой.
@@ -1657,15 +1692,17 @@ class Hasher:
             if no_folder:
                 shown = ', '.join(no_folder[:3])
                 more = f' и ещё {len(no_folder) - 3}' if len(no_folder) > 3 else ''
-                parts.append(f'нет папки: {shown}{more}')
+                parts.append(f'Нет папки: {shown}{more}')
             if with_folder:
-                parts.append(f'в {len(with_folder)} раздачах нет '
+                parts.append(f'Нет файлов: '
                              f'{sum(m for m, _n in with_folder)} из '
-                             f'{sum(n for _m, n in with_folder)} файлов')
-            log.warning('[%s] %d раздач ждут свои файлы (%s). '
-                        'Без перепроверки. Файлы — снова %s. Список — '
-                        'waiting.log.', self._client_label(cid), len(items),
-                        '; '.join(parts), self._next_pass_text())
+                             f'{sum(n for _m, n in with_folder)} в раздачах: '
+                             f'{len(with_folder)}')
+            log.warning('[%s] Ждут свои файлы раздач: %d (%s). Перепроверку '
+                        'не запускаем, иначе qBittorrent перекачает всё. '
+                        'Файлы посмотрим снова %s. Список — waiting.log.',
+                        self._client_label(cid), len(items),
+                        ' · '.join(parts), self._next_pass_text())
 
     def _problem_tag_found(self, cands: list[Torrent],
                            problem_tags: set[str]) -> None:
@@ -1682,7 +1719,9 @@ class Hasher:
             try:
                 rows = client.torrents_raw([t.client_hash for t in items])
             except RequestError as exc:
-                log.debug('[метки] %s: %s', client.config.label, exc)
+                log.debug('Метки · %s: Не удалось прочитать раздачи из '
+                          'клиента (%s) — Повторим в следующий проход.',
+                          client.config.label, exc)
                 continue
             fresh: dict[str, Torrent] = {}
             for row in rows:
@@ -1704,9 +1743,9 @@ class Hasher:
                 if rec['status'] == 'done':
                     self.state.retry_to_parsed(h)
                 self._reconcile_tags(hashes={h})
-                log.info('Торрент %s «%s» (%s): метка проблемы — '
-                         'полная проверка.', h, t.name,
-                         self._client_label(t.client_id))
+                log.info('Раздача «%s» (%s, %s): Стоит метка проблемы, а в '
+                         'базе проблемы нет — Будет полная проверка hashd.',
+                         t.name, self._client_label(t.client_id), h)
                 self._story(h, 'problem_tag', t,
                             tags=','.join(sorted(found)))
 
@@ -1733,7 +1772,8 @@ class Hasher:
             self._story(h, 'retry', t, tries=r['tries'],
                         changed=r['snapshot'] != self._snapshot(t))
         if retried:
-            log.info('Проблемные раздачи — новая попытка: %d.', len(retried))
+            log.info('Новая попытка для проблемных раздач (Прошло '
+                     'broken_recheck_hours): %d.', len(retried))
             self._reconcile_tags(hashes=set(retried))
         return retried
 
@@ -1772,7 +1812,7 @@ class Hasher:
                     if url_text and RUTRACKER_PATTERN.search(url_text):
                         return True, f'announce-list={url_text[:80]!r}'
 
-        evidence = (f"нет совпадений; comment={comment_text[:40]!r}, "
+        evidence = (f"Нет признаков rutracker: comment={comment_text[:40]!r}, "
                     f"announce={announce_text[:40]!r}")
         return False, evidence
 
@@ -1781,8 +1821,8 @@ class Hasher:
         metainfo, info_bytes = bdecode_metainfo(raw_bytes)
         computed = hashlib.sha1(info_bytes).hexdigest().upper()
         if computed != info_hash:
-            raise ValueError(f'info_hash: вычислено {computed}, '
-                             f'клиент сообщил {info_hash}')
+            raise ValueError(f'info_hash не совпадает: В .torrent {computed}, '
+                             f'в qBittorrent {info_hash}')
 
         is_rutracker, evidence = self._is_rutracker_torrent(metainfo)
         if not is_rutracker:
@@ -1814,14 +1854,14 @@ class Hasher:
             except UnicodeDecodeError as exc:
                 byte = exc.object[exc.start] if exc.object and exc.start < len(exc.object) else 0
                 errors.append(f'{enc}: UnicodeDecodeError: {exc.reason} '
-                              f'(byte 0x{byte:02x} in position {exc.start})')
+                              f'(Байт 0x{byte:02x} на позиции {exc.start})')
                 continue
             except (ValueError, LookupError, TypeError) as exc:
                 errors.append(f'{enc}: {type(exc).__name__}: {exc}')
                 continue
 
         raise ValueError(
-            'ни одна кодировка не подошла. Попытки: ' + '; '.join(errors))
+            'Ни одна кодировка не подошла. Попытки: ' + '; '.join(errors))
 
     def _parse_torrents(self) -> None:
         todo = self.state.torrents_by_status('new')
@@ -1852,7 +1892,7 @@ class Hasher:
             max_workers = min(PARSE_AUTO_WORKERS, total)
         else:
             max_workers = min(self.config.parse_concurrency, total)
-        log.info('Разбор .torrent: %d торрентов, %d клиент(ов), %d поток(ов).',
+        log.info('Разбор .torrent: Раздач %d · Клиентов %d · Потоков %d.',
                  total, len(by_client), max_workers)
 
         def worker_one(info_hash: str
@@ -1860,8 +1900,8 @@ class Hasher:
                                   str | None, str | None, str, str, str]:
             t = self._copy(info_hash)
             if t is None:
-                return (info_hash, None, 0, b'', None, 'копия не найдена',
-                        'error', 'v1', '')
+                return (info_hash, None, 0, b'', None,
+                        'Раздачи больше нет в клиенте', 'error', 'v1', '')
             try:
                 client = self.clients[t.client_id]
                 raw = client.torrent_bytes(t)
@@ -1901,8 +1941,10 @@ class Hasher:
                 self._reconcile_tags(hashes={info_hash})
             elif err:
                 self._story(info_hash, 'parse_failed', t, reason=err)
-                log.debug('Торрент %s «%s»: разбор .torrent не удался, '
-                          'удаляем: %s', info_hash, name, err)
+                log.debug('Раздача «%s» (%s): Не удалось разобрать .torrent '
+                          '(%s) — Запись удалена из базы, в следующий проход '
+                          'раздача будет добавлена заново.',
+                          name, info_hash, err)
                 results_n, accepted_n, _q_n, _wb = \
                     self.state.delete_torrent(info_hash)
                 self._c_hashed -= results_n
@@ -1915,18 +1957,23 @@ class Hasher:
                     if self._should_recheck(info_hash):
                         self.state.mark_piece_check_needs_recheck(info_hash)
                         self._reconcile_tags(hashes={info_hash})
-                        log.info('Торрент %s «%s»: piece-check невозможен (%s) '
-                                 '→ recheck в qBittorrent',
-                                 info_hash, name, skip_reason)
+                        log.info('Раздача «%s» (%s): Полная проверка hashd '
+                                 'невозможна (%s) — Будет перепроверка в '
+                                 'qBittorrent.', name, info_hash,
+                                 SKIP_REASON_TEXT.get(skip_reason,
+                                                      skip_reason))
                     else:
                         self.state.mark_piece_checked_partial(info_hash)
                         self._reconcile_tags(hashes={info_hash})
-                        log.info('Торрент %s «%s»: piece-check пропущен (%s), '
-                                 'только SHA256',
-                                 info_hash, name, skip_reason)
-                log.debug('Торрент %s «%s»: разобрано %d файлов, кодировка %s, '
-                          'piece_length=%d, pieces=%d',
-                          info_hash, name, len(files_map), encoding,
+                        log.info('Раздача «%s» (%s): Полная проверка hashd '
+                                 'невозможна (%s) — Считаются только хэши '
+                                 'файлов, без проверки кусков.', name,
+                                 info_hash,
+                                 SKIP_REASON_TEXT.get(skip_reason,
+                                                      skip_reason))
+                log.debug('Раздача «%s» (%s): Разобран .torrent · Файлов %d · '
+                          'Кодировка %s · Кусок %d байт · Кусков %d',
+                          name, info_hash, len(files_map), encoding,
                           piece_length, len(pieces) // 20)
             if cid is not None:
                 self.live.client_done(cid)
@@ -1964,10 +2011,11 @@ class Hasher:
             raise
 
         if self._alien_skipped > 0:
-            log.info('Пропущено торрентов не с rutracker.org: %d '
-                     '(детали: alien.log)', self._alien_skipped)
+            log.info('Пропущено раздач не с rutracker.org: %d '
+                     '(Список — alien.log).', self._alien_skipped)
         parsed = self.state.torrents_by_status('parsed')
-        log.info('Разбор .torrent завершён: %d готовы к планированию.', len(parsed))
+        log.info('Разбор .torrent завершён: Раздач готово к поиску файлов %d.',
+                 len(parsed))
 
     # --- Фаза 4: план ---------------------------------------------------
 
@@ -1981,8 +2029,8 @@ class Hasher:
 
         files_map = self.state.load_torrent_files(info_hash)
         if files_map is None:
-            log.warning('Торрент %s «%s»: нет карты файлов; возвращаем в разбор.',
-                        info_hash, t.name)
+            log.warning('Раздача «%s» (%s): В базе нет списка файлов — '
+                        '.torrent будет разобран заново.', t.name, info_hash)
             self.state.set_torrent_status(info_hash, 'new')
             self._reconcile_tags(hashes={info_hash})
             return None, [], 0
@@ -2013,8 +2061,10 @@ class Hasher:
             rec = self.state.record(info_hash)
             first = rec is None or rec['problem'] != 'plan_error'
             (log.warning if first else log.debug)(
-                'Торрент %s «%s» (%s, save_path=%r): план отложен: %s',
-                info_hash, t.name, label, t.save_path, exc)
+                'Раздача «%s» (%s, %s): Не удалось получить список файлов из '
+                'qBittorrent (%s) — Метка !broken!, повторим в следующий '
+                'проход. Папка: %s',
+                t.name, label, info_hash, exc, t.save_path)
             self.state.set_torrent_status(info_hash, 'waiting')
             if first:
                 self.state.set_problem(info_hash, 'plan_error', gave_up=True,
@@ -2023,7 +2073,8 @@ class Hasher:
                             next='broken_only', error=str(exc))
             self._reconcile_tags(hashes={info_hash})
             return ('waiting',
-                    [(f'<plan_error: {exc}>', 'plan_error', 0, None)],
+                    [(f'<qBittorrent не отдал список файлов: {exc}>',
+                      'plan_error', 0, None)],
                     count_non_pad(files_map))
 
         root_str = str(root) if root else '?'
@@ -2043,10 +2094,10 @@ class Hasher:
         if result.verdict in ('waiting', 'broken_all') and result.mangled_info.get('mangled'):
             mi = result.mangled_info
             log.warning(
-                'Торрент %s «%s» (%s): имена файлов испорчены qBittorrent '
-                '(%d/%d путей с "___" или U+FFFD) — Force recheck может '
-                'помочь; root=%r', info_hash, t.name, label,
-                mi['mangled_paths'], mi['total'], root_str)
+                'Раздача «%s» (%s, %s): qBittorrent испортил имена файлов '
+                '(%d из %d путей с «___» или U+FFFD) — Может помочь '
+                'перепроверка в qBittorrent. Папка: %s', t.name, label,
+                info_hash, mi['mangled_paths'], mi['total'], root_str)
             self._story(info_hash, 'qbittorrent_mangled', t,
                         mangled=f'{mi["mangled_paths"]}/{mi["total"]}',
                         root=root_str, encoding=encoding_used or '?')
@@ -2058,9 +2109,9 @@ class Hasher:
 
         if result.verdict == 'broken_all':
             if not already_rechecked and self._should_recheck(info_hash):
-                log.info('Торрент %s «%s»: все %d файлов не совпали → '
-                         'перепроверка в qBittorrent',
-                         info_hash, t.name, result.total_files)
+                log.info('Раздача «%s» (%s): Ни один из %d файлов не совпал '
+                         '— Перепроверка в qBittorrent.',
+                         t.name, info_hash, result.total_files)
                 self._recheck_problem(info_hash, t, 'broken_all', 'problem',
                                       root=root_str,
                                       encoding=encoding_used or '?')
@@ -2072,9 +2123,9 @@ class Hasher:
             first_parts = (files_map[non_pad[0]]['parts'] if non_pad else [])
             api_root_name = first_parts[0] if first_parts else '?'
             self._report_problem(
-                f'Торрент {info_hash} «{t.name}» ({label}): все '
-                f'{result.total_files} файлов не совпали с файлами клиента '
-                f'(в торренте {api_root_name!r}) → !broken!.')
+                f'Раздача «{t.name}» ({label}, {info_hash}): Ни один из '
+                f'{result.total_files} файлов не совпал с файлами в клиенте '
+                f'(Папка в .torrent: «{api_root_name}») — Метка !broken!.')
             self._found_problem_broken(
                 info_hash, t, 'broken_all', root=root_str,
                 encoding=encoding_used or '?', total=result.total_files,
@@ -2083,27 +2134,27 @@ class Hasher:
 
         if result.verdict == 'broken_mismatch':
             if not already_rechecked and self._should_recheck(info_hash):
-                log.info('Торрент %s «%s»: %d файлов другого размера → '
-                         'перепроверка в qBittorrent',
-                         info_hash, t.name, len(result.client_mismatched))
+                log.info('Раздача «%s» (%s): Размер не совпадает у файлов: %d '
+                         '— Перепроверка в qBittorrent.',
+                         t.name, info_hash, len(result.client_mismatched))
                 self._recheck_problem(info_hash, t, 'size_mismatch', 'problem',
                                       files=len(result.client_mismatched))
                 return 'recheck', [], result.total_files
 
             reasons = {m['reason'] for m in result.client_mismatched}
             if 'size_mismatch_on_disk' in reasons:
-                hint = ('файлы на диске изменены (пересозданы/обновлены), '
-                        'qBittorrent не перепроверял раздачу')
+                hint = ('Файлы на диске изменились после скачивания, а '
+                        'перепроверки в qBittorrent не было')
             else:
-                hint = 'qBittorrent сообщает размер, отличный от торрента'
+                hint = 'qBittorrent показывает размер не такой, как в .torrent'
             sample = [
                 f'{m["api_path"]} ({m["size"]} → '
                 f'{m.get("disk_size") if m.get("disk_size") is not None else m["native_size"]})'
                 for m in result.client_mismatched[:5]]
             self._report_problem(
-                f'Торрент {info_hash} «{t.name}» ({label}): '
-                f'{len(result.client_mismatched)} файлов другого размера '
-                f'({hint}) → !broken!.')
+                f'Раздача «{t.name}» ({label}, {info_hash}): Размер не '
+                f'совпадает у файлов: {len(result.client_mismatched)} '
+                f'({hint}) — Метка !broken!.')
             self._found_problem_broken(
                 info_hash, t, 'size_mismatch',
                 files=len(result.client_mismatched), sample=repr(sample))
@@ -2113,10 +2164,10 @@ class Hasher:
             if already_rechecked:
                 sample = [m[0] for m in result.missing[:5]]
                 self._report_problem(
-                    f'Торрент {info_hash} «{t.name}» ({label}): после '
-                    f'перепроверки (qBittorrent: 100%) не найдены '
-                    f'{len(result.missing)}/{result.total_files} файлов '
-                    f'→ !broken!.')
+                    f'Раздача «{t.name}» ({label}, {info_hash}): После '
+                    f'перепроверки qBittorrent показывает 100%, а на диске '
+                    f'нет {len(result.missing)} из {result.total_files} '
+                    f'файлов — Метка !broken!.')
                 self._found_problem_broken(
                     info_hash, t, 'waiting_after_recheck', root=root_str,
                     missing=f'{len(result.missing)}/{result.total_files}',
@@ -2124,8 +2175,8 @@ class Hasher:
                 return 'broken', [], result.total_files
 
             if self._should_recheck(info_hash):
-                log.info('Торрент %s «%s»: не найдено %d/%d файлов → '
-                         'перепроверка в qBittorrent', info_hash, t.name,
+                log.info('Раздача «%s» (%s): На диске нет %d из %d файлов — '
+                         'Перепроверка в qBittorrent.', t.name, info_hash,
                          len(result.missing), result.total_files)
                 self._recheck_problem(
                     info_hash, t, 'waiting', 'problem', root=root_str,
@@ -2162,7 +2213,7 @@ class Hasher:
         if not todo:
             return
         self.live.clear_clients()
-        self.live.set_header('Планирование')
+        self.live.set_header('Поиск файлов на диске')
         by_client: dict[int, list[str]] = {}
         for h in todo:
             t = self._working_copy(h)
@@ -2170,7 +2221,8 @@ class Hasher:
                 by_client.setdefault(t.client_id, []).append(h)
         for cid, hashes in by_client.items():
             self.live.register_client(cid, self.clients[cid].config.comment,
-                                      phase='Планирование', total=len(hashes))
+                                      phase='Поиск файлов на диске',
+                                      total=len(hashes))
         hash_to_client = {h: cid for cid, lst in by_client.items() for h in lst}
         self.live.set_plan_total(len(hash_to_client))
 
@@ -2192,8 +2244,8 @@ class Hasher:
                         with waiting_lock:
                             waiting_details[info_hash] = (total_files, missing)
             except Exception as exc:
-                log.exception('Торрент %s: ошибка планирования: %s',
-                              info_hash, exc)
+                log.exception('Раздача %s: Сбой при поиске файлов на диске '
+                              '— %s', info_hash, exc)
             finally:
                 cid = hash_to_client.get(info_hash)
                 if cid is not None:
@@ -2204,7 +2256,8 @@ class Hasher:
         if workers <= 0:
             workers = min(16, len(todo))
         workers = min(workers, len(todo))
-        log.info('Планирование: %d торрентов, %d поток(ов).', len(todo), workers)
+        log.info('Поиск файлов на диске: Раздач %d · Потоков %d.',
+                 len(todo), workers)
 
         try:
             if workers <= 1:
@@ -2220,7 +2273,8 @@ class Hasher:
                         try:
                             fut.result()
                         except Exception as exc:
-                            log.exception('Планировщик упал: %s', exc)
+                            log.exception('Сбой поиска файлов на диске: %s',
+                                          exc)
         finally:
             self.live.clear_plan()
 
@@ -2235,17 +2289,17 @@ class Hasher:
                 for _p, reason, _e, _d in missing:
                     key = reason.split(':', 1)[0]
                     reasons[key] = reasons.get(key, 0) + 1
-            reasons_str = ', '.join(f'{r}:{n}'
+            reasons_str = ', '.join(f'{r} {n}'
                                     for r, n in sorted(reasons.items()))
-            log.info('Планирование завершено: planned %d, done %d, '
-                     'waiting %d (файлов %d: %s; детали: waiting.log), '
-                     'broken %d, recheck %d.',
+            log.info('Поиск файлов завершён: К чтению %d · Уже прочитаны %d '
+                     '· Ждут файлы %d (Не найдено файлов %d: %s · Список — '
+                     'waiting.log) · !broken! %d · На перепроверку %d.',
                      counts['planned'], counts['done'],
                      counts['waiting'], total_missing, reasons_str,
                      counts['broken'], counts['recheck'])
         else:
-            log.info('Планирование завершено: planned %d, done %d, '
-                     'waiting %d, broken %d, recheck %d.',
+            log.info('Поиск файлов завершён: К чтению %d · Уже прочитаны %d '
+                     '· Ждут файлы %d · !broken! %d · На перепроверку %d.',
                      counts['planned'], counts['done'],
                      counts['waiting'], counts['broken'], counts['recheck'])
         self._refresh_overall(force=True)
@@ -2269,15 +2323,16 @@ class Hasher:
                         file=result.absolute_path or '?', error=result.error)
             if is_fatal:
                 self._report_problem(
-                    f'Файл {result.api_path} ({result.info_hash}) '
-                    f'пропущен сразу: {result.error}')
+                    f'Раздача {result.info_hash}: Файл {result.api_path} не '
+                    f'прочитан — {result.error}. Повторять не будем.')
             else:
                 self._report_problem(
-                    f'Файл {result.api_path} ({result.info_hash}) '
-                    f'пропущен после {count} попыток: {result.error}')
+                    f'Раздача {result.info_hash}: Файл {result.api_path} не '
+                    f'прочитан за попыток: {count} — {result.error}.')
             self.state.queue_delete(result.info_hash, result.api_path)
         else:
-            log.warning('Торрент %s: %s (попытка %d/%d): %s',
+            log.warning('Раздача %s: Файл %s не прочитан (Попытка %d из %d): '
+                        '%s — Повторим.',
                         result.info_hash, result.api_path,
                         count, self.config.max_attempts, result.error)
 
@@ -2290,13 +2345,15 @@ class Hasher:
 
         if tr.error:
             if (self._should_recheck(h) or size_over) and t is not None:
-                log.info('Торрент %s «%s»: файл не найден/короче → '
-                         'перепроверка в qBittorrent', h, name)
+                log.info('Раздача «%s» (%s): Файл не найден, изменился или '
+                         'размер не совпадает — Перепроверка в qBittorrent.',
+                         name, h)
                 self._recheck_problem(h, t, 'file_fatal', 'problem',
                                       size_over=size_over, error=tr.error)
                 return
-            log.info('Торрент %s «%s» (%s): проверка не завершена: %s',
-                     h, name, label, tr.error)
+            log.info('Раздача «%s» (%s, %s): Полная проверка hashd не '
+                     'закончена (%s) — Метка !broken!.',
+                     name, label, h, tr.error)
             self.state.queue_delete_torrent(h)
             if t is not None:
                 self._found_problem_broken(h, t, 'file_fatal', error=tr.error)
@@ -2319,14 +2376,14 @@ class Hasher:
             self.state.mark_piece_checked(h, True)
             self.state.queue_delete_torrent(h)
             self._reconcile_tags(hashes={h})
-            log.debug('Торрент %s «%s»: piece-check OK: %d pieces',
-                      h, name, tr.n_pieces)
+            log.debug('Раздача «%s» (%s): Полная проверка hashd пройдена · '
+                      'Кусков %d', name, h, tr.n_pieces)
             self._piece_ok += 1
             return
 
         if self._should_recheck(h) and t is not None:
-            log.info('Торрент %s «%s»: битые куски (%d/%d) → перепроверка '
-                     'в qBittorrent', h, name, tr.corrupted, tr.n_pieces)
+            log.info('Раздача «%s» (%s): Битых кусков %d из %d — Перепроверка '
+                     'в qBittorrent.', name, h, tr.corrupted, tr.n_pieces)
             self._recheck_problem(h, t, 'piece_mismatch', 'problem',
                                   corrupted=f'{tr.corrupted}/{tr.n_pieces}')
             return
@@ -2334,8 +2391,9 @@ class Hasher:
         # Перепроверка невозможна: broken с отметкой проверки (pca > 0) —
         # в конце прохода может быть запущена перекачка.
         self.state.mark_piece_checked(h, False, 'piece_mismatch')
-        if not (self.config.redownload_broken
-                and self.state.redownload_at(h) == 0):
+        will_redownload = (self.config.redownload_broken
+                           and self.state.redownload_at(h) == 0)
+        if not will_redownload:
             self.state.give_up(h, self._snapshot(t))
         self.state.queue_delete_torrent(h)
         deleted = self.state.purge_unaccepted_results(h)
@@ -2343,8 +2401,10 @@ class Hasher:
         self._c_pending -= deleted
         self._reconcile_tags(hashes={h})
         self._report_problem(
-            f'Торрент {h} «{name}» ({label}): битые куски, {tr.corrupted} '
-            f'из {tr.n_pieces} → !broken!.')
+            f'Раздача «{name}» ({label}, {h}): Битых кусков {tr.corrupted} '
+            f'из {tr.n_pieces} — Метка !broken!.'
+            + (' В конце прохода будет запущена перекачка.'
+               if will_redownload else ''))
         self._story(h, 'problem', t, reason='piece_mismatch',
                     corrupted=f'{tr.corrupted}/{tr.n_pieces}')
         self._piece_broken += 1
@@ -2388,6 +2448,7 @@ class Hasher:
                 continue
             if tr.error:
                 continue  # worker упал на этом торренте — данные отбрасываем
+            self._pass_read += 1
             if tr.pieces_ok or tr.n_pieces == 0:
                 for fr in buffered:
                     inserts.append((fr.info_hash, fr.api_path,
@@ -2398,6 +2459,7 @@ class Hasher:
         if inserts or deletes:
             new_n, delta_pending, unaccepted = \
                 self.state.batch_insert_and_delete(inserts, deletes)
+            self._pass_hashes += len(inserts)
             self._c_hashed += new_n
             self._c_pending += delta_pending
             self._c_uploaded = max(0, self._c_uploaded - unaccepted)
@@ -2423,7 +2485,7 @@ class Hasher:
 
         all_stats = self.state.queue_stats_by_device()
         if not all_stats:
-            log.info('Хэширование: очередь пуста.')
+            log.info('Хэширование: Новых файлов для чтения нет.')
             return
 
         pending_devices = deque(sorted(all_stats.keys()))
@@ -2440,12 +2502,12 @@ class Hasher:
         self.live.set_header('Хэширование')
         self.live.set_hash_total(total_files, total_bytes)
         readers_desc = ', '.join(
-            f'{d}={self._disk_readers.get(d, self.config.readers_per_disk)}'
+            f'{d} {self._disk_readers.get(d, self.config.readers_per_disk)}'
             for d in sorted(all_stats))
-        log.info('Хэширование: %d файлов (%s) на %d диске(ах), '
-                 'потоков чтения: %s, по %d дисков одновременно.',
+        log.info('Хэширование: Файлов %d (%s) · Дисков %d, одновременно %d '
+                 '· Потоков чтения: %s.',
                  total_files, format_bytes(total_bytes), total_devices,
-                 readers_desc, concurrent)
+                 concurrent, readers_desc)
 
         results_buffer = max(1000, self.config.disk_queue_buffer * 10)
         pool = TorrentPool(self, self.live, self.stop,
@@ -2506,7 +2568,7 @@ class Hasher:
                 pool.abort()
             stuck = pool.join(timeout=10.0)
             if stuck:
-                log.warning('Воркеры не завершились за 10с: %s',
+                log.warning('Потоки чтения не остановились за 10 с: %s',
                             ', '.join(stuck))
             self._drain_results(pool)
 
@@ -2515,28 +2577,62 @@ class Hasher:
                 continue
             self.state.set_torrent_status(h, 'waiting')
             self._reconcile_tags(hashes={h})
-            log.info('Торрент %s: не финализирован, повторим в следующем '
-                     'проходе.', h)
+            log.info('Раздача %s: Чтение не закончено — Продолжим в '
+                     'следующий проход.', h)
 
         self.live.set_hash_total(0, 0)
-        log.info('Хэширование завершено: piece-check OK=%d, broken=%d, '
-                 'без проверки=%d.',
+        log.info('Хэширование завершено: Прошли полную проверку hashd %d · '
+                 'Битых %d · Без проверки кусков %d.',
                  self._piece_ok, self._piece_broken, self._piece_no_check)
         self._refresh_overall(force=True)
 
     # --- Фаза: перекачка ------------------------------------------------
 
+    def _wait_again_stalled(self, rows) -> set[str]:
+        """Перекачки, которые hashd перестал ждать (стояли без движения
+        дольше redownload_stall_days), а срок с тех пор увеличен или снят
+        (-1): время без движения меньше нового срока → снова ждём
+        (!broken! + Recheck + Redownload). Срок и время — из settings.ini и
+        базы, поэтому это работает и после перезапуска."""
+        limit = self.config.stall_limit_seconds
+        back: set[str] = set()
+        for r in rows:
+            if not (r['gave_up'] and r['problem'] == 'redownload_stalled'):
+                continue
+            if limit is not None and r['stall_run'] >= limit:
+                continue
+            h = r['info_hash']
+            self.state.set_problem(h, 'redownload', gave_up=False)
+            back.add(h)
+            t = self._copy(h)
+            log.info('Перекачка: «%s» (%s, %s) — %s, а без движения она %s. '
+                     'Снова ждём её.',
+                     t.name if t else '?',
+                     self._client_label(t.client_id if t else r['client_id']),
+                     h, 'Срок ожидания снят' if limit is None
+                     else f'Срок ожидания теперь {self.config.stall_limit_text}',
+                     format_span(r['stall_run']))
+            self._story(h, 'redownload_waiting_again', t,
+                        run_hours=round(r['stall_run'] / 3600, 1),
+                        limit_days=self.config.redownload_stall_days)
+        if back:
+            self._reconcile_tags(hashes=back)
+        return back
+
     def _check_redownloads(self) -> int:
-        """Перекачки. 100% → полная проверка hashd. 5 дней работы без
-        движения (остановленная не считается; любое движение — снова с 0) →
-        только !broken!. Сдвинулась после этого — снова ждём. Начатые
-        перекачки ведутся и после redownload_broken = false."""
+        """Перекачки. 100% → полная проверка hashd. redownload_stall_days
+        дней работы без движения (остановленная не считается; любое
+        движение — снова с 0) → только !broken!. Сдвинулась после этого
+        или срок увеличен — снова ждём. Начатые перекачки ведутся и после
+        redownload_broken = false."""
         if not self._redownload_lock.acquire(blocking=False):
             return 0
         try:
             rows = self.state.torrents_with_redownload()
             if not rows:
                 return 0
+            waiting_again = self._wait_again_stalled(rows)
+            limit = self.config.stall_limit_seconds
             now = time.time()
             completed = 0
             by_client: dict[int, list] = {}
@@ -2551,7 +2647,8 @@ class Hasher:
                 try:
                     raw = client.torrents_raw([t.client_hash for _r, t in items])
                 except RequestError as exc:
-                    log.debug('[перекачка] %s: %s', client.config.label, exc)
+                    log.debug('Перекачка · %s: Не удалось прочитать '
+                              'состояние раздач: %s', client.config.label, exc)
                     continue
                 fresh: dict[str, Torrent] = {}
                 for row in raw:
@@ -2563,6 +2660,7 @@ class Hasher:
                     t = fresh.get(h)
                     if t is None:
                         continue
+                    gave_up = bool(r['gave_up']) and h not in waiting_again
                     if t.state in WAIT_STATES:
                         self.state.set_stall(h, r['stall_mark'],
                                              r['stall_run'], now)
@@ -2575,8 +2673,9 @@ class Hasher:
                         self._found_problem_broken(h, t, 'still_errored',
                                                    state=t.state,
                                                    during='redownload')
-                        log.warning('Перекачка «%s» (%s, %s): раздача в '
-                                    'ошибке (%s); !broken!, снова через '
+                        log.warning('Перекачка: «%s» (%s, %s) — Раздача ушла '
+                                    'в ошибку (%s). Перекачка остановлена, '
+                                    'метка !broken!, новая попытка через '
                                     '%g ч.', t.name, client.config.label, h,
                                     t.state,
                                     self.config.broken_recheck_hours)
@@ -2587,15 +2686,16 @@ class Hasher:
                             try:
                                 client.pause([t.client_hash])
                             except RequestError as exc:
-                                log.warning('Перекачка «%s»: остановить '
-                                            'снова не удалось: %s',
-                                            t.name, exc)
+                                log.warning('Перекачка: «%s» (%s) — Не '
+                                            'удалось снова остановить '
+                                            'раздачу после докачки: %s',
+                                            t.name, client.config.label, exc)
                         self._refresh_copy(t)
                         self._reconcile_tags(hashes={h})
                         completed += 1
-                        log.info('Перекачка: «%s» (%s, %s) — 100%%, '
-                                 'полная проверка hashd', t.name,
-                                 client.config.label, h)
+                        log.info('Перекачка: «%s» (%s, %s) — Докачана до '
+                                 '100%%. Дальше полная проверка hashd.',
+                                 t.name, client.config.label, h)
                         self._story(h, 'redownload_complete', t,
                                     stopped_again=bool(r['redl_stop']))
                         continue
@@ -2603,11 +2703,11 @@ class Hasher:
                             else t.progress)
                     if mark > r['stall_mark']:
                         self.state.set_stall(h, mark, 0.0, now)
-                        if r['gave_up']:
+                        if gave_up:
                             self.state.set_problem(h, 'redownload',
                                                    gave_up=False)
                             self._reconcile_tags(hashes={h})
-                            log.info('Перекачка «%s» (%s): снова движется '
+                            log.info('Перекачка: «%s» (%s) — Снова качается '
                                      '(%.1f%%).', t.name,
                                      client.config.label, t.progress * 100)
                             self._story(h, 'redownload_moving', t,
@@ -2618,20 +2718,26 @@ class Hasher:
                         run += min(max(0.0, now - r['stall_seen']),
                                    STALL_STEP_MAX_SECONDS)
                     self.state.set_stall(h, r['stall_mark'], run, now)
-                    if run >= STALL_LIMIT_SECONDS and not r['gave_up']:
+                    if limit is not None and run >= limit and not gave_up:
                         self.state.give_up(h, self._snapshot(t),
                                            'redownload_stalled')
                         self._reconcile_tags(hashes={h})
-                        log.warning('Перекачка «%s» (%s, %s): %.1f%% — 5 дней '
-                                    'работы без движения; остаётся '
-                                    '!broken!.', t.name, client.config.label,
-                                    h, t.progress * 100)
+                        log.warning('Перекачка: «%s» (%s, %s) — Стоит на '
+                                    '%.1f%% уже %s, пока раздача запущена '
+                                    '(Срок — %s). Метка %s снята, остаётся '
+                                    '!broken!.',
+                                    t.name, client.config.label, h,
+                                    t.progress * 100, format_span(run),
+                                    self.config.stall_limit_text,
+                                    self.config.redownloading_tag
+                                    if self.config.redownloading_tag_enabled
+                                    else self.config.recheck_tag)
                         self._story(h, 'redownload_stalled', t,
                                     progress=round(t.progress, 4),
                                     run_hours=round(run / 3600, 1))
             if completed:
-                log.info('Перекачано и готово к проверке: %d торрентов.',
-                         completed)
+                log.info('Докачаны перекачкой и ждут полной проверки hashd: '
+                         '%d.', completed)
             return completed
         finally:
             self._redownload_lock.release()
@@ -2649,9 +2755,9 @@ class Hasher:
             # Ошибка осталась (диск полон, нет доступа, битые сектора):
             # только !broken!, снова — через broken_recheck_hours.
             self._found_problem_broken(h, t, 'still_errored', state=t.state)
-            log.warning('Перепроверка: «%s» (%s, %s) — ошибка осталась (%s); '
-                        '!broken!, снова через %g ч.', t.name, label, h,
-                        t.state, self.config.broken_recheck_hours)
+            log.warning('Перепроверка: «%s» (%s, %s) — Ошибка осталась (%s). '
+                        'Метка !broken!, новая попытка через %g ч.', t.name,
+                        label, h, t.state, self.config.broken_recheck_hours)
             return False
         if t.complete:
             self.state.mark_piece_check_recheck_ok(h)
@@ -2661,10 +2767,12 @@ class Hasher:
                 try:
                     client.resume([t.client_hash])
                 except RequestError as exc:
-                    log.warning('Перепроверка OK: «%s»: start не удался: %s',
-                                t.name, exc)
-            log.info('Перепроверка OK: «%s» (%s, %s) — 100%%, pieces %s/%s; '
-                     'дальше проверка hashd', t.name, label, h, have, num)
+                    log.warning('Перепроверка: «%s» (%s) — Не удалось снова '
+                                'запустить раздачу после перепроверки: %s',
+                                t.name, label, exc)
+            log.info('Перепроверка: «%s» (%s, %s) — 100%% (Кусков %s из %s). '
+                     'Дальше полная проверка hashd.', t.name, label, h, have,
+                     num)
             self._story(h, 'recheck_ok', t, pieces=f'{have}/{num}',
                         next='hashd_check')
             return True
@@ -2679,9 +2787,10 @@ class Hasher:
         if not did_redownload:
             self.state.give_up(h, self._snapshot(t))
             self._reconcile_tags(hashes={h})
-        log.info('Перепроверка FAIL: «%s» (%s, %s) — %.1f%% → %s',
+        log.info('Перепроверка: «%s» (%s, %s) — Есть битые куски, %.1f%%. %s',
                  t.name, label, h, t.progress * 100,
-                 'перекачка' if did_redownload else '!broken!')
+                 'Запущена перекачка.' if did_redownload
+                 else 'Метка !broken!.')
         self._story(h, 'recheck_fail', t, progress=round(t.progress, 4),
                     pieces=f'{have}/{num}',
                     next='redownload' if did_redownload else 'broken_only')
@@ -2715,7 +2824,8 @@ class Hasher:
                 try:
                     rows = client.torrents_raw([ch for _h, ch in items])
                 except RequestError as exc:
-                    log.debug('Перепроверка [%s]: %s', client.config.label, exc)
+                    log.debug('Перепроверка · %s: Не удалось прочитать '
+                              'состояние раздач: %s', client.config.label, exc)
                     continue
                 fresh: dict[str, Torrent] = {}
                 for row in rows:
@@ -2746,8 +2856,8 @@ class Hasher:
                 try:
                     prefs = client.preferences()
                 except RequestError as exc:
-                    log.warning('Перепроверка [%s]: не удалось прочитать '
-                                'preferences: %s', client.config.label, exc)
+                    log.warning('[%s] Не удалось прочитать настройки '
+                                'qBittorrent: %s', client.config.label, exc)
                     self._recheck_prefs_failed.add(cid)
                     continue
                 try:
@@ -2763,13 +2873,16 @@ class Hasher:
                 continue
             try:
                 client.set_preferences(max_active_checking_torrents=need)
-                log.info('Перепроверка [%s]: max_active_checking_torrents '
-                         '%d → %d (дисков в этом проходе: %d)',
-                         client.config.label, cur, need, need)
+                log.info('[%s] Одновременных перепроверок в qBittorrent '
+                         'теперь %d вместо %d (Столько дисков с '
+                         'перепроверками в этом проходе) · Настройка '
+                         'max_active_checking_torrents.',
+                         client.config.label, need, cur)
                 self._recheck_prefs_value[cid] = need
             except RequestError as exc:
-                log.warning('Перепроверка [%s]: не удалось поднять '
-                            'max_active_checking_torrents до %d: %s',
+                log.warning('[%s] Не удалось поднять число одновременных '
+                            'перепроверок в qBittorrent до %d '
+                            '(max_active_checking_torrents): %s',
                             client.config.label, need, exc)
                 self._recheck_prefs_failed.add(cid)
 
@@ -2777,8 +2890,9 @@ class Hasher:
         if not self.config.recheck_suspicious:
             stuck = self.state.torrents_by_status('recheck')
             if stuck:
-                log.warning('recheck_suspicious=false, но перепроверки ждут '
-                            '%d торрентов — только !broken!.', len(stuck))
+                log.warning('Перепроверки выключены (recheck_suspicious = '
+                            'false), а ждут перепроверки раздач: %d — Им '
+                            'ставится только !broken!.', len(stuck))
                 for h in stuck:
                     t = self._copy(h)
                     rec = self.state.record(h)
@@ -2871,14 +2985,15 @@ class Hasher:
                 try:
                     rows = client.torrents_raw([t.client_hash])
                 except RequestError as exc:
-                    log.debug('Перепроверка [%s] «%s»: не удалось узнать '
-                              'состояние: %s', client.config.label, t.name, exc)
+                    log.debug('Перепроверка · %s «%s»: Не удалось узнать '
+                              'состояние раздачи: %s', client.config.label,
+                              t.name, exc)
                     q.appendleft(h)
                     return
                 cur = torrent_from_row(rows[0], t.client_id) if rows else None
                 if cur is None:
-                    log.debug('Перепроверка [%s] «%s»: торрент исчез из '
-                              'клиента, пропускаем', client.config.label,
+                    log.debug('Перепроверка · %s «%s»: Раздачи больше нет в '
+                              'клиенте — Пропускаем', client.config.label,
                               t.name)
                     continue
                 if h in self._files_back:
@@ -2893,12 +3008,13 @@ class Hasher:
                 if was_running:
                     try:
                         client.pause([t.client_hash])
-                        log.info('Перепроверка: «%s» (%s) — остановлен '
-                                 '(%s) для перепроверки',
-                                 t.name, client.config.label, state)
+                        log.info('Перепроверка: «%s» (%s) — Раздача '
+                                 'остановлена на время перепроверки (Была: '
+                                 '%s).', t.name, client.config.label, state)
                     except RequestError as exc:
-                        log.warning('Перепроверка: «%s» (%s) — stop '
-                                    'не удался: %s; продолжаем',
+                        log.warning('Перепроверка: «%s» (%s) — Не удалось '
+                                    'остановить раздачу (%s). Перепроверку '
+                                    'всё равно запускаем.',
                                     t.name, client.config.label, exc)
                     if RECHECK_PAUSE_DELAY > 0:
                         if self.stop.wait(RECHECK_PAUSE_DELAY):
@@ -2909,8 +3025,8 @@ class Hasher:
                 try:
                     client.recheck([t.client_hash])
                 except RequestError as exc:
-                    log.debug('Перепроверка [%s] «%s»: %s',
-                              client.config.label, t.name, exc)
+                    log.debug('Перепроверка · %s «%s»: Не удалось запустить: '
+                              '%s', client.config.label, t.name, exc)
                     with self._recheck_track_lock:
                         self._recheck_in_phase.discard(h)
                     q.appendleft(h)
@@ -2929,8 +3045,9 @@ class Hasher:
                     'last_progress': -1.0,
                     'last_change': time.monotonic(),
                 }
-                log.info('Перепроверка: «%s» (%s, диск %s, %s) — отправлена '
-                         '(%s)', t.name, client.config.label, dev, h,
+                log.info('Перепроверка: «%s» (%s, диск %s, %s) — Запущена в '
+                         'qBittorrent (Раздача %s).', t.name,
+                         client.config.label, dev, h,
                          'была в ошибке' if was_running is None
                          else 'была запущена' if was_running
                          else 'была остановлена')
@@ -2962,7 +3079,8 @@ class Hasher:
                         rows = client.torrents_raw(
                             [active[h]['client_hash'] for h in hashes])
                     except RequestError as exc:
-                        log.debug('Перепроверка [%s]: %s',
+                        log.debug('Перепроверка · %s: Не удалось прочитать '
+                                  'состояние раздач: %s',
                                   client.config.label, exc)
                         continue
                     fresh: dict[str, Torrent] = {}
@@ -2987,8 +3105,8 @@ class Hasher:
                                 meta['last_change'] = time.monotonic()
                             elif time.monotonic() - meta['last_change'] >= 300:
                                 log.debug(
-                                    'Перепроверка «%s» (диск %s): %.1f%% без '
-                                    'изменений за 5 мин',
+                                    'Перепроверка: «%s» (Диск %s) — %.1f%%, '
+                                    '5 мин без изменений',
                                     cur.name, meta['device'], cur.progress * 100)
                                 meta['last_change'] = time.monotonic()
                             continue
@@ -3087,8 +3205,9 @@ class Hasher:
         built = self._build_batch()
         if built is None:
             if self._c_pending > 0:
-                log.warning('_c_pending=%d, но в results нет accepted=0; '
-                            'сбрасываем счётчик.', self._c_pending)
+                log.warning('Счётчик неотправленных хэшей (%d) расходится с '
+                            'базой: Отправлять нечего — Счётчик обнулён.',
+                            self._c_pending)
                 self._c_pending = 0
             return True, 'ok'
         payload, selected, body_size = built
@@ -3098,15 +3217,18 @@ class Hasher:
             if (not isinstance(response, dict)
                     or response.get('status') != 'pending'
                     or not response.get('submission_id')):
-                raise RequestError('API не подтвердил постановку в очередь.')
+                raise RequestError('Keepers API не подтвердил, что принял '
+                                   'хэши.')
         except RequestError as exc:
             msg = str(exc)
             if 'HTTP 413' in msg:
                 return self._handle_413(exc, body_size)
-            self.errors_log.error('Отправка в API: %s', exc)
-            log.warning('API: %s', _short_error_msg(msg))
+            self.errors_log.error('Отправка хэшей в Keepers API: %s', exc)
+            log.warning('Keepers API: %s — Повторим позже.',
+                        _short_error_msg(msg))
             return False, 'retry'
         accepted_n = self.state.mark_results_accepted(selected)
+        self._pass_sent += accepted_n
         self._c_uploaded += accepted_n
         self._c_pending -= accepted_n
         return True, 'ok'
@@ -3114,11 +3236,11 @@ class Hasher:
     def _handle_413(self, exc: RequestError, body_size: int) -> tuple[bool, str]:
         if (self._batch_torrents_limit <= MIN_BATCH_TORRENTS
                 and self._batch_files_limit <= MIN_BATCH_FILES):
-            msg = (f'HTTP 413 даже при минимальном батче '
-                   f'({self._batch_torrents_limit} торрентов / '
-                   f'{self._batch_files_limit} файлов, {body_size // 1024} КБ). '
-                   f'Проверьте nginx client_max_body_size на сервере. '
-                   f'Отправка остановлена до перезапуска.')
+            msg = (f'Keepers API отклоняет даже самую маленькую пачку хэшей '
+                   f'(HTTP 413 · Раздач {self._batch_torrents_limit} · '
+                   f'Файлов {self._batch_files_limit} · '
+                   f'{body_size // 1024} КБ). Отправка хэшей остановлена до '
+                   f'перезапуска hashd.')
             self.errors_log.error(msg)
             log.warning(msg)
             self.live.add_error(msg)
@@ -3131,11 +3253,13 @@ class Hasher:
         self._batch_files_limit = max(MIN_BATCH_FILES, old_f // 2)
         self._max_payload_bytes = max(100_000, self._max_payload_bytes // 2)
         new_kb = self._max_payload_bytes // 1024
-        log.debug('HTTP 413: батч %d×%d (max %d КБ) → %d×%d (max %d КБ), '
-                  'повтор.',
+        log.debug('Keepers API: HTTP 413 — Пачка уменьшена с %d×%d (До %d '
+                  'КБ) до %d×%d (До %d КБ), повтор.',
                   old_t, old_f, old_kb,
                   self._batch_torrents_limit, self._batch_files_limit, new_kb)
-        log.warning('API: HTTP 413, батч уменьшен до %d×%d',
+        log.warning('Keepers API: Слишком большая пачка (HTTP 413) — '
+                    'Отправляем снова пачками поменьше (Раздач до %d · '
+                    'Файлов до %d).',
                     self._batch_torrents_limit, self._batch_files_limit)
         return False, 'too_large'
 
@@ -3201,8 +3325,8 @@ class Hasher:
     def _write_report(self) -> None:
         """waiting.log: проблемные раздачи (этап, причина, с какого
         времени, попытки, что дальше) и раздачи, ждущие файлов."""
-        with Timed(self.live, 'Отчёт waiting.log') as timed:
-            timed.result = f'{format_count(self._write_report_inner())} раздач'
+        with Timed(self.live, 'Запись waiting.log') as timed:
+            timed.result = f'Раздач {format_count(self._write_report_inner())}'
 
     def _write_report_inner(self) -> int:
         cfg = self.config
@@ -3219,28 +3343,34 @@ class Hasher:
             want, _drop = self._stage_tags(stage)
             problem = rec['problem']
             if stage == 'recheck':
-                note = ('перепроверка qBittorrent' if rec['status'] == 'recheck'
-                        else 'полная проверка hashd')
+                note = ('Перепроверка в qBittorrent'
+                        if rec['status'] == 'recheck'
+                        else 'Полная проверка hashd')
             elif stage == 'redownloaded':
-                note = ('полная проверка hashd, затем приём хэшей '
-                        'Keepers API → Verified')
+                note = ('Полная проверка hashd, потом Keepers API принимает '
+                        'хэши — Verified')
             elif stage == 'redownload':
-                note = (f'перекачка: {t.progress * 100:.1f}%, без движения '
-                        f'{self._ago(rec["stall_run"])} работы из 5 д'
-                        if t is not None else 'перекачка')
+                limit = (', без срока' if cfg.stall_limit_seconds is None
+                         else f' из {cfg.stall_limit_text}')
+                note = (f'Перекачка: '
+                        f'{t.progress * 100:.1f}'.replace('.', ',')
+                        + f'%, стоит {self._ago(rec["stall_run"])}{limit} '
+                        f'(Пока раздача запущена)'
+                        if t is not None else 'Перекачка')
             elif problem in PLACE_PROBLEMS:
                 detail = self._place_detail.get(h)
-                note = (f'{detail}; ' if detail else '') + (
-                    'файлы проверяются каждый проход: все на месте — '
-                    'перепроверка')
+                note = (f'{detail}. ' if detail else '') + (
+                    'hashd смотрит файлы каждый проход: Все на месте — '
+                    'Перепроверка в qBittorrent')
             elif problem == 'still_errored':
-                note = f'снова через {cfg.broken_recheck_hours:g} ч'
+                note = f'Новая попытка через {cfg.broken_recheck_hours:g} ч'
             elif rec['status'] == 'broken' and rec['gave_up']:
-                note = ('снова, когда раздача изменится (или раз в 7 дней)')
+                note = ('Новая попытка, когда раздача изменится в '
+                        'qBittorrent (Или раз в 7 дней)')
             elif rec['status'] == 'broken':
-                note = f'снова через {cfg.broken_recheck_hours:g} ч'
+                note = f'Новая попытка через {cfg.broken_recheck_hours:g} ч'
             else:
-                note = 'снова при следующем проходе'
+                note = 'Новая попытка в следующий проход'
             since = rec['problem_since'] or rec['processed_at']
             problems.append({
                 'hash': h,
@@ -3248,7 +3378,11 @@ class Hasher:
                 'client': self._client_label(
                     t.client_id if t is not None else rec['client_id']),
                 'stage': ' + '.join(x for x in order if x and x in want),
-                'reason': PROBLEM_TEXT.get(problem, problem or rec['status']),
+                'reason': (PROBLEM_TEXT['redownload_stalled'].format(
+                               limit=cfg.stall_limit_text)
+                           if problem == 'redownload_stalled'
+                           else PROBLEM_TEXT.get(problem,
+                                                 problem or rec['status'])),
                 'since': (f'{fmt_ts(since)} ({self._ago(now - since)})'
                           if since else '?'),
                 'tries': str(rec['tries']),
@@ -3310,13 +3444,17 @@ class Hasher:
                 self._load_database()
 
                 if self.config.dry_run:
-                    log.info('[dry-run] Только хэшировать, не отправлять.')
+                    log.info('Пробный запуск (dry-run): Хэши считаются, но в '
+                             'Keepers API не отправляются.')
                 if 0 < self.config.client_requests_per_second < 200:
-                    log.info('Совет: client_requests_per_second=%g может ограничивать '
-                             'скорость. Локальный qBittorrent выдерживает 1000+.',
+                    log.info('Совет: client_requests_per_second = %g может '
+                             'замедлять обмен с qB WebAPI. qBittorrent на этом '
+                             'же компьютере выдерживает 1000 запросов в '
+                             'секунду и больше.',
                              self.config.client_requests_per_second)
                 if self.config.parse_concurrency == 0:
-                    log.info('parse_concurrency=0: auto = %d потоков на торренты.',
+                    log.info('parse_concurrency = 0: Потоков разбора .torrent '
+                             '%d (Число выбрано автоматически).',
                              PARSE_AUTO_WORKERS)
                 self._refresh_overall(force=True)
 
@@ -3326,12 +3464,16 @@ class Hasher:
                         # Сигнал фонового потока во время прохода не
                         # теряется: сбрасывается только в начале прохода.
                         self._pass_wakeup.clear()
+                        self._pass_read = self._pass_hashes = 0
+                        self._pass_sent = 0
 
                         if self.config.alien_recheck_hours > 0:
                             alien_reset = self.state.reset_alien_to_new(
                                 self.config.alien_recheck_hours)
                             if alien_reset:
-                                log.info('Alien (старше %.1fч) → new: %d торрентов.',
+                                log.info('Раздачи не с rutracker.org будут '
+                                         'проверены снова (Прошло больше %g '
+                                         'ч): %d.',
                                          self.config.alien_recheck_hours,
                                          len(alien_reset))
                                 self._reconcile_tags(hashes=set(alien_reset))
@@ -3355,23 +3497,27 @@ class Hasher:
                         redownloaded_done = self._check_redownloads()
                         rechecked_ok = self._phase_recheck()
                         if redownloaded_done or rechecked_ok:
-                            log.debug('Повторный plan+hash: redownloaded=%d, '
-                                      'recheck OK=%d',
+                            log.debug('Ещё раз поиск и чтение файлов: После '
+                                      'перекачки %d · После перепроверки %d',
                                       redownloaded_done, rechecked_ok)
                             self._plan()
                             self._phase_hash()
 
                         self._refresh_overall(force=True)
-                        log.info('Проход завершён: %d хэшировано, %d отправлено, '
-                                 '%d ждут отправки.',
-                                 self._c_hashed, self._c_uploaded, self._c_pending)
-
                         if (not self.config.dry_run and self._c_pending > 0
                                 and not self._upload_fatal):
                             self._wait_uploads()
 
                         self._promote_healthy()
                         self._write_report()
+                        self._refresh_overall(force=True)
+                        log.info('Проход завершён. За проход: Прочитано '
+                                 'раздач %d · Посчитано хэшей %d · Принято '
+                                 'Keepers API %d. Всего в базе: Хэшей %d · '
+                                 'Принято Keepers API %d · Ждут отправки %d.',
+                                 self._pass_read, self._pass_hashes,
+                                 self._pass_sent, self._c_hashed,
+                                 self._c_uploaded, self._c_pending)
 
                         if self.config.once:
                             if self.config.dry_run:
@@ -3380,7 +3526,10 @@ class Hasher:
                         span = self.config.rescan_minutes * 60
                         title = 'Следующий проход через'
                     except RequestError as exc:
-                        log.warning('Проход отложен: %s', exc)
+                        log.warning('Проход прерван: %s — %s', exc,
+                                    'hashd завершает работу (Режим --once).'
+                                    if self.config.once
+                                    else 'Повтор через 1 мин.')
                         if self.config.once:
                             return 1
                         span, title = 60.0, 'Повтор прохода через'
@@ -3392,13 +3541,14 @@ class Hasher:
             self.stop.set()
             upload_thread.join(timeout=5)
             if upload_thread.is_alive():
-                log.warning('Поток отправки не завершился за 5с.')
+                log.warning('Отправка хэшей не остановилась за 5 с.')
             backup_thread.join(timeout=60)
             if backup_thread.is_alive():
-                log.warning('Поток бэкапа не завершился за 60с.')
+                log.warning('Резервное копирование базы не закончилось за '
+                            '60 с.')
             tag_thread.join(timeout=5)
             if tag_thread.is_alive():
-                log.warning('Поток синхронизации меток не завершился за 5с.')
+                log.warning('Проверка меток не остановилась за 5 с.')
             for client in self.clients.values():
                 try:
                     client.close()

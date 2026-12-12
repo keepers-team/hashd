@@ -18,11 +18,14 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from config import __version__
+
 if TYPE_CHECKING:
     from config import ClientConfig
 
 
 log = logging.getLogger('hashd')
+USER_AGENT = f'hashd/{__version__}'
 INFO_HASH = re.compile(r'[0-9a-fA-F]{40}\Z')
 MAX_RESPONSE = 128 * 1024 * 1024
 PROGRESS_COMPLETE = 1.0 - 1e-9
@@ -49,24 +52,24 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def _bdecode_at(data: bytes, pos: int, depth: int) -> tuple[Any, int]:
     if depth > MAX_BENCODE_DEPTH:
-        raise BencodeError('Bencode: слишком глубокая вложенность.')
+        raise BencodeError('Повреждённый .torrent: Слишком глубокая вложенность данных.')
     if pos >= len(data):
-        raise BencodeError(f'Bencode: неожиданный конец данных в позиции {pos}.')
+        raise BencodeError(f'Повреждённый .torrent: Файл обрывается (Байт {pos}).')
     ch = data[pos:pos + 1]
     if ch == b'i':
         end = data.find(b'e', pos)
         if end < 0:
-            raise BencodeError(f'Bencode: незавершённое целое в позиции {pos}.')
+            raise BencodeError(f'Повреждённый .torrent: Число не закончено (Байт {pos}).')
         raw = data[pos + 1:end]
         if not re.fullmatch(rb'-?[0-9]+', raw):
-            raise BencodeError(f'Bencode: неверное целое {raw!r} в позиции {pos}.')
+            raise BencodeError(f'Повреждённый .torrent: Неверное число {raw!r} (Байт {pos}).')
         return int(raw), end + 1
     if ch == b'l':
         items: list[Any] = []
         p = pos + 1
         while True:
             if p >= len(data):
-                raise BencodeError(f'Bencode: незавершённый список в позиции {pos}.')
+                raise BencodeError(f'Повреждённый .torrent: Список не закончен (Байт {pos}).')
             if data[p:p + 1] == b'e':
                 return items, p + 1
             item, p = _bdecode_at(data, p, depth + 1)
@@ -76,66 +79,66 @@ def _bdecode_at(data: bytes, pos: int, depth: int) -> tuple[Any, int]:
         p = pos + 1
         while True:
             if p >= len(data):
-                raise BencodeError(f'Bencode: незавершённый словарь в позиции {pos}.')
+                raise BencodeError(f'Повреждённый .torrent: Словарь не закончен (Байт {pos}).')
             if data[p:p + 1] == b'e':
                 return result, p + 1
             key, p = _bdecode_at(data, p, depth + 1)
             if not isinstance(key, bytes):
-                raise BencodeError(f'Bencode: ключ словаря должен быть bytes, '
-                                   f'получено {type(key).__name__} в позиции {p}.')
+                raise BencodeError(f'Повреждённый .torrent: Ключ словаря не строка '
+                                   f'({type(key).__name__}, байт {p}).')
             if key in result:
-                raise BencodeError(f'Bencode: дублирующийся ключ {key!r}.')
+                raise BencodeError(f'Повреждённый .torrent: Ключ {key!r} повторяется.')
             value, p = _bdecode_at(data, p, depth + 1)
             result[key] = value
     if ch.isdigit():
         colon = data.find(b':', pos)
         if colon < 0:
-            raise BencodeError(f'Bencode: незавершённая длина строки в позиции {pos}.')
+            raise BencodeError(f'Повреждённый .torrent: Длина строки не закончена (Байт {pos}).')
         raw = data[pos:colon]
         if not re.fullmatch(rb'0|[1-9][0-9]*', raw):
-            raise BencodeError(f'Bencode: неверная длина строки {raw!r}.')
+            raise BencodeError(f'Повреждённый .torrent: Неверная длина строки {raw!r}.')
         length = int(raw)
         end = colon + 1 + length
         if end > len(data):
             raise BencodeError(
-                f'Bencode: длина {length} превышает данные '
-                f'({len(data) - colon - 1} байт доступно).')
+                f'Повреждённый .torrent: Строка длиной {length} байт, а до конца '
+                f'файла {len(data) - colon - 1} байт.')
         return data[colon + 1:end], end
-    raise BencodeError(f'Bencode: неожиданный байт {ch!r} в позиции {pos} '
-                       f'(контекст: {data[max(0, pos-8):pos+8]!r}).')
+    raise BencodeError(f'Повреждённый .torrent: Лишний байт {ch!r} (Байт {pos}, '
+                       f'рядом: {data[max(0, pos-8):pos+8]!r}).')
 
 
 def bdecode_metainfo(data: bytes) -> tuple[dict[bytes, Any], bytes]:
     """Разобрать .torrent; вернуть (metainfo, сырые байты info для SHA1)."""
     if len(data) > MAX_BENCODE_SIZE:
-        raise BencodeError(f'Bencode: размер {len(data)} превышает 64 МиБ.')
+        raise BencodeError(f'.torrent больше 64 МиБ ({len(data)} байт).')
     if data[:1] != b'd':
-        raise BencodeError(f'Bencode: метаинфо должно быть словарём, '
-                           f'получен первый байт {data[:1]!r}.')
+        raise BencodeError(f'Файл не похож на .torrent '
+                           f'(Первый байт {data[:1]!r}).')
     metainfo: dict[bytes, Any] = {}
     pos = 1
     info_start = info_end = None
     while True:
         if pos >= len(data):
-            raise BencodeError('Bencode: незавершённый словарь метаинфо.')
+            raise BencodeError('Повреждённый .torrent: Файл обрывается.')
         if data[pos:pos + 1] == b'e':
             pos += 1
             break
         key, pos = _bdecode_at(data, pos, 1)
         if not isinstance(key, bytes):
-            raise BencodeError('Bencode: ключ словаря должен быть bytes.')
+            raise BencodeError('Повреждённый .torrent: Ключ словаря не строка.')
         if key in metainfo:
-            raise BencodeError(f'Bencode: дублирующийся ключ {key!r} в метаинфо.')
+            raise BencodeError(f'Повреждённый .torrent: Ключ {key!r} повторяется.')
         value_start = pos
         value, pos = _bdecode_at(data, pos, 1)
         metainfo[key] = value
         if key == b'info':
             info_start, info_end = value_start, pos
     if pos != len(data):
-        raise BencodeError(f'Bencode: лишние байты после метаинфо '
-                           f'(позиция {pos}, всего {len(data)}).')
+        raise BencodeError(f'Повреждённый .torrent: Лишние байты в конце '
+                           f'(С байта {pos} из {len(data)}).')
     if info_start is None or info_end is None:
-        raise BencodeError('Bencode: отсутствует info.')
+        raise BencodeError('Повреждённый .torrent: Нет раздела info.')
     return metainfo, data[info_start:info_end]
 
 
@@ -155,7 +158,7 @@ def torrent_meta(metainfo: dict[bytes, Any],
     """Разобрать метаинфо: (files_map, piece_length, pieces_bytes)."""
     info = metainfo.get(b'info')
     if not isinstance(info, dict):
-        raise ValueError('Info торрента должно быть словарём.')
+        raise ValueError('Повреждённый .torrent: Раздел info не словарь.')
 
     if encoding is None:
         declared = metainfo.get(b'encoding', b'utf-8')
@@ -169,9 +172,9 @@ def torrent_meta(metainfo: dict[bytes, Any],
     piece_length = info.get(b'piece length')
     pieces = info.get(b'pieces')
     if type(piece_length) is not int or piece_length < 1:
-        raise ValueError('Некорректный info.piece length.')
+        raise ValueError('Повреждённый .torrent: Неверный размер куска (info.piece length).')
     if not isinstance(pieces, bytes) or len(pieces) % 20 != 0:
-        raise ValueError('Некорректный info.pieces (не кратен 20).')
+        raise ValueError('Повреждённый .torrent: Неверный список кусков (info.pieces).')
 
     def component(value: str) -> str:
         if not isinstance(value, str):
@@ -206,7 +209,7 @@ def torrent_meta(metainfo: dict[bytes, Any],
             is_pad: bool = False) -> bool:
         try:
             if not parts or type(size) is not int or not 0 <= size <= 2**63 - 1:
-                raise ValueError(f'Невалидный размер {size} или пустые части.')
+                raise ValueError(f'Повреждённый .torrent: Неверный размер файла ({size}) или пустой путь.')
             normalized = [component(part) for part in parts]
         except ValueError:
             if skip_invalid_paths and size == 0:
@@ -220,7 +223,7 @@ def torrent_meta(metainfo: dict[bytes, Any],
                 original = tuple(parts[:end])
                 if directories.setdefault(directory, original) != original:
                     raise ValueError(
-                        f'Коллизия нормализации директории {directory!r}.')
+                        f'В .torrent две разные папки дают один путь {directory!r}.')
 
         lower_path = path.lower()
         need_dedup = path in files or (case_insensitive and lower_path in seen_lower_paths)
@@ -249,10 +252,10 @@ def torrent_meta(metainfo: dict[bytes, Any],
     if b'files' in info:
         entries = info[b'files']
         if not isinstance(entries, list):
-            raise ValueError('Список файлов торрента должен быть массивом.')
+            raise ValueError('Повреждённый .torrent: Неверный список файлов.')
         for idx, entry in enumerate(entries):
             if not isinstance(entry, dict):
-                raise ValueError(f'Файл #{idx} должен быть словарём.')
+                raise ValueError(f'Повреждённый .torrent: Неверная запись файла №{idx}.')
             size = entry.get(b'length')
             utf8 = entry.get(b'path.utf-8')
             try:
@@ -274,40 +277,12 @@ def torrent_meta(metainfo: dict[bytes, Any],
     elif b'length' in info:
         add([root], info[b'length'], False, False)
     else:
-        raise ValueError('Поддерживаются только v1/hybrid раскладки.')
+        raise ValueError('Поддерживаются только .torrent v1 и гибридные (v1 + v2).')
     if not files:
-        raise ValueError('В метаинфо нет файлов.')
+        raise ValueError('В .torrent нет файлов.')
     if directories.keys() & files.keys():
-        raise ValueError('Конфликт файла и директории.')
+        raise ValueError('В .torrent файл и папка с одним путём.')
     return files, piece_length, pieces
-
-
-def extract_file_tree(metainfo: dict) -> dict[tuple[bytes, ...], bytes]:
-    """Извлечь v2 Merkle roots из file tree (BEP 52)."""
-    info = metainfo.get(b'info')
-    if not isinstance(info, dict):
-        return {}
-    tree = info.get(b'file tree')
-    if not isinstance(tree, dict):
-        return {}
-
-    result: dict[tuple[bytes, ...], bytes] = {}
-
-    def walk(node: Any, path: list[bytes]) -> None:
-        if not isinstance(node, dict):
-            return
-        for key, value in node.items():
-            if not isinstance(key, bytes) or not isinstance(value, dict):
-                continue
-            if key == b'':
-                root = value.get(b'pieces root')
-                if isinstance(root, bytes) and len(root) == 32:
-                    result[tuple(path)] = root
-            else:
-                walk(value, path + [key])
-
-    walk(tree, [])
-    return result
 
 
 # --- HTTP через urllib (для API, редко и с прокси) ----------------------
@@ -321,7 +296,7 @@ def socks_handlers(proxy: dict[str, Any]) -> list[urllib.request.BaseHandler]:
     """
     kind = proxy['kind']
     if kind not in ('SOCKS4', 'SOCKS4A', 'SOCKS5', 'SOCKS5H'):
-        raise ValueError('Прокси должен быть HTTP, SOCKS4/4A или SOCKS5/5H.')
+        raise ValueError('Тип прокси: Нужно HTTP, SOCKS4, SOCKS4A, SOCKS5 или SOCKS5H.')
     try:
         import socks
     except ImportError as exc:
@@ -369,15 +344,14 @@ def socks_handlers(proxy: dict[str, Any]) -> list[urllib.request.BaseHandler]:
 
 
 class Http:
-    """HTTP-клиент для API отчётов (urllib, с прокси и ретраями)."""
+    """HTTP-клиент для Keepers API (urllib, с прокси). Каждый запрос — одна
+    попытка: когда повторять, решает вызывающий (отправка хэшей ждёт
+    backoff_seconds)."""
 
     def __init__(self, base_url: str, timeout: float = 30, username: str = '',
-                 password: str = '', proxy: dict[str, Any] | None = None,
-                 retries: int = 0, retry_backoff: tuple[float, ...] = (1.0, 3.0, 10.0)):
+                 password: str = '', proxy: dict[str, Any] | None = None):
         self.base_url, self.timeout = base_url, timeout
-        self.retries = retries
-        self.retry_backoff = retry_backoff
-        self.headers = {'User-Agent': 'hashd/1.7.2'}
+        self.headers = {'User-Agent': USER_AGENT}
         if username or password:
             token = base64.b64encode(f'{username}:{password}'.encode()).decode('ascii')
             self.headers['Authorization'] = 'Basic ' + token
@@ -395,22 +369,24 @@ class Http:
                     hostname = '[' + hostname + ']'
                 url = f'http://{auth}{hostname}:{proxy["port"]}'
                 handlers = [urllib.request.ProxyHandler({'http': url, 'https': url})]
-                log.info('HTTP-прокси %s:%d; DNS: локальный '
-                         '(HTTP-прокси не умеет remote DNS).',
+                log.info('HTTP-прокси %s:%d · DNS: На этом компьютере '
+                         '(HTTP-прокси по-другому не умеет).',
                          proxy['host'], proxy['port'])
             else:
                 handlers = socks_handlers(proxy)
                 remote_opt = bool(proxy.get('remote_dns', True))
                 if kind in ('SOCKS4A', 'SOCKS5H'):
-                    dns_desc = 'через прокси (SOCKS4A/SOCKS5H)'
+                    dns_desc = 'Через прокси-сервер (SOCKS4A и SOCKS5H всегда так)'
                     if not remote_opt:
-                        log.warning('[proxy] remote_dns=false игнорируется для '
-                                    'type=%s (по определению типа).', kind)
+                        log.warning('[proxy] remote_dns = false не действует '
+                                    'для %s: Этот тип всегда узнаёт адреса '
+                                    'через прокси-сервер.', kind)
                 elif kind == 'SOCKS4':
-                    dns_desc = 'локальный (SOCKS4 не поддерживает hostname)'
+                    dns_desc = 'На этом компьютере (SOCKS4 по-другому не умеет)'
                 else:
-                    dns_desc = 'через прокси' if remote_opt else 'локальный'
-                log.info('%s-прокси %s:%d; DNS: %s.',
+                    dns_desc = ('Через прокси-сервер' if remote_opt
+                                else 'На этом компьютере')
+                log.info('%s-прокси %s:%d · DNS: %s.',
                          kind, proxy['host'], proxy['port'], dns_desc)
         self.opener = urllib.request.build_opener(
             *handlers, NoRedirect(), urllib.request.HTTPCookieProcessor(self.cookies),
@@ -431,65 +407,25 @@ class Http:
             body = json.dumps(data, ensure_ascii=False).encode('utf-8')
             request_headers['Content-Type'] = 'application/json'
         request = urllib.request.Request(url, body, request_headers, method=method)
-
-        last_error = ''
-        for attempt in range(self.retries + 1):
+        try:
             try:
-                try:
-                    response = self.opener.open(request, timeout=self.timeout)
-                except urllib.error.HTTPError as exc:
-                    code = exc.code
-                    if code in (429, 500, 502, 503, 504) and attempt < self.retries:
-                        retry_after = ''
-                        try:
-                            retry_after = exc.headers.get('Retry-After', '') or ''
-                        except AttributeError:
-                            pass
-                        try:
-                            delay = (float(retry_after) if retry_after
-                                     else self.retry_backoff[min(attempt, len(self.retry_backoff) - 1)])
-                        except (ValueError, TypeError):
-                            delay = self.retry_backoff[min(attempt, len(self.retry_backoff) - 1)]
-                        log.debug('%s %s: HTTP %d, повтор через %.1fс',
-                                  method, url, code, delay)
-                        time.sleep(delay)
-                        last_error = f'HTTP {code}'
-                        continue
-                    response = exc
-                with response:
-                    raw = response.read(MAX_RESPONSE + 1)
-                    if len(raw) > MAX_RESPONSE:
-                        raise RequestError(f'Ответ {url} превышает 128 МиБ.')
-                    return response.code, raw, response.headers
-            except urllib.error.URLError as exc:
-                reason = getattr(exc, 'reason', exc)
-                last_error = f'URLError: {reason}'
-                if attempt < self.retries:
-                    delay = self.retry_backoff[min(attempt, len(self.retry_backoff) - 1)]
-                    log.debug('%s %s: %s, повтор через %.1fс', method, url, reason, delay)
-                    time.sleep(delay)
-                    continue
-                raise RequestError(f'Сетевая ошибка ({method} {url}): {reason}') from None
-            except TimeoutError:
-                last_error = f'таймаут {self.timeout:.0f}с'
-                if attempt < self.retries:
-                    delay = self.retry_backoff[min(attempt, len(self.retry_backoff) - 1)]
-                    log.debug('%s %s: таймаут, повтор через %.1fс', method, url, delay)
-                    time.sleep(delay)
-                    continue
-                raise RequestError(f'Таймаут соединения ({method} {url}, '
-                                   f'{self.timeout:.0f}с)') from None
-            except (OSError, http.client.HTTPException) as exc:
-                last_error = f'{type(exc).__name__}: {exc}'
-                if attempt < self.retries:
-                    delay = self.retry_backoff[min(attempt, len(self.retry_backoff) - 1)]
-                    log.debug('%s %s: %s, повтор через %.1fс',
-                              method, url, type(exc).__name__, delay)
-                    time.sleep(delay)
-                    continue
-                raise RequestError(f'Сетевая ошибка ({method} {url}): '
-                                   f'{type(exc).__name__}: {exc}') from None
-        raise RequestError(f'Исчерпаны попытки ({method} {url}): {last_error}')
+                response = self.opener.open(request, timeout=self.timeout)
+            except urllib.error.HTTPError as exc:
+                response = exc  # код ответа разбирает вызывающий
+            with response:
+                raw = response.read(MAX_RESPONSE + 1)
+                if len(raw) > MAX_RESPONSE:
+                    raise RequestError(f'Ответ {url} больше 128 МиБ.')
+                return response.code, raw, response.headers
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, 'reason', exc)
+            raise RequestError(f'Сетевая ошибка ({method} {url}): {reason}') from None
+        except TimeoutError:
+            raise RequestError(f'Нет ответа за {self.timeout:.0f} с '
+                               f'(Таймаут, {method} {url})') from None
+        except (OSError, http.client.HTTPException) as exc:
+            raise RequestError(f'Сетевая ошибка ({method} {url}): '
+                               f'{type(exc).__name__}: {exc}') from None
 
     def json(self, method: str, path: str = '', *, expected: int = 200, **options) -> Any:
         code, raw, _ = self.request(method, path, **options)
@@ -499,12 +435,13 @@ class Http:
                 snippet = raw[:200].decode('utf-8', errors='replace')
             except Exception:
                 snippet = repr(raw[:200])
-            raise RequestError(f'HTTP {code} от {path or "клиента"}: {snippet}')
+            raise RequestError(f'Keepers API: HTTP {code} '
+                               f'({path or "запрос"}): {snippet}')
         try:
             return json.loads(raw)
         except (ValueError, UnicodeError):
-            raise RequestError(f'Неверный JSON от {path or "клиента"}: '
-                               f'{raw[:200]!r}') from None
+            raise RequestError(f'Keepers API: Неверный ответ '
+                               f'({path or "запрос"}): {raw[:200]!r}') from None
 
 
 # --- HTTP через http.client с keep-alive (для qBittorrent) --------------
@@ -532,7 +469,7 @@ class KeepAliveHttp:
                  max_pool_size: int = 16, max_idle_seconds: float = 20.0):
         parsed = urllib.parse.urlsplit(base_url)
         if parsed.scheme not in ('http', 'https') or not parsed.hostname:
-            raise ValueError(f'Неверный URL: {base_url}')
+            raise ValueError(f'Неверный адрес клиента: {base_url}')
         self.scheme = parsed.scheme
         self.host = parsed.hostname
         self.port = parsed.port or (443 if parsed.scheme == 'https' else 80)
@@ -540,7 +477,7 @@ class KeepAliveHttp:
         self.timeout = timeout
         self.max_pool_size = max_pool_size
         self.max_idle_seconds = max_idle_seconds
-        self.headers = {'User-Agent': 'hashd/1.7.2', 'Connection': 'keep-alive'}
+        self.headers = {'User-Agent': USER_AGENT, 'Connection': 'keep-alive'}
         if username or password:
             token = base64.b64encode(f'{username}:{password}'.encode()).decode('ascii')
             self.headers['Authorization'] = 'Basic ' + token
@@ -629,7 +566,7 @@ class KeepAliveHttp:
                 response = conn.getresponse()
                 raw = response.read(MAX_RESPONSE + 1)
                 if len(raw) > MAX_RESPONSE:
-                    raise RequestError(f'Ответ {full_path} превышает 128 МиБ.')
+                    raise RequestError(f'Ответ {full_path} больше 128 МиБ.')
 
                 for name, value in response.getheaders():
                     if name.lower() == 'set-cookie':
@@ -644,7 +581,7 @@ class KeepAliveHttp:
             except _STALE_EXC as exc:
                 last_exc = exc
                 if attempt == 0:
-                    log.debug('KeepAliveHttp: %s %s — stale (%s), retry',
+                    log.debug('qB WebAPI: %s %s — Соединение закрыто (%s), повтор',
                               method, full_path, type(exc).__name__)
                     continue
                 raise RequestError(
@@ -669,12 +606,13 @@ class KeepAliveHttp:
                 snippet = raw[:200].decode('utf-8', errors='replace')
             except Exception:
                 snippet = repr(raw[:200])
-            raise RequestError(f'HTTP {code} от {path or "клиента"}: {snippet}')
+            raise RequestError(f'qBittorrent: HTTP {code} '
+                               f'({path or "запрос"}): {snippet}')
         try:
             return json.loads(raw)
         except (ValueError, UnicodeError):
-            raise RequestError(f'Неверный JSON от {path or "клиента"}: '
-                               f'{raw[:200]!r}') from None
+            raise RequestError(f'qBittorrent: Неверный ответ '
+                               f'({path or "запрос"}): {raw[:200]!r}') from None
 
 
 # --- RateLimiter --------------------------------------------------------
@@ -771,11 +709,10 @@ def is_workable(t: Torrent, include_incomplete: bool = False) -> bool:
 
 
 class TorrentClient:
-    """Адаптер qBittorrent 5+: чтение, метки, recheck."""
+    """Адаптер qBittorrent 4.x / 5.x: чтение, метки, recheck."""
 
     def __init__(self, config: 'ClientConfig',
                  requests_per_second: float = 1000.0,
-                 retry_backoff: tuple[float, ...] = (1.0, 3.0, 10.0),
                  max_pool_size: int = 16):
         self.config = config
         self.http = KeepAliveHttp(config.base_url + 'api/v2/',
@@ -791,7 +728,6 @@ class TorrentClient:
         #   False → pause/resume (qBittorrent 4.x, WebAPI < 2.11.0)
         self._webapi_version: tuple[int, int, int] | None = None
         self._use_new_endpoints: bool | None = None
-        del retry_backoff
 
     def login(self) -> None:
         with self._login_lock:
@@ -800,7 +736,8 @@ class TorrentClient:
             })
             if code not in (200, 204) or raw.strip().lower() == b'fails.':
                 raise RequestError(f'qBittorrent [{self.config.label}]: '
-                                   f'не удалось войти (HTTP {code}).')
+                                   f'Не удалось войти (HTTP {code}). Проверьте '
+                                   f'логин и пароль клиента в WebTLO.')
             self._logged_in = True
 
     def close(self) -> None:
@@ -824,20 +761,23 @@ class TorrentClient:
             self._rate.wait()
             code, raw, _ = self._request_with_login('GET', 'app/webapiVersion')
         except RequestError as exc:
-            log.warning('[%s] не удалось определить WebAPI версию: %s; '
-                        'использую pause/resume (fallback на 404)',
+            log.warning('[%s] Версия qB WebAPI не определена (%s): Для '
+                        'остановки и запуска раздач hashd сначала пробует '
+                        'команды qBittorrent 4.x.',
                         self.config.label, exc)
             return
         if code != 200:
-            log.warning('[%s] GET app/webapiVersion → HTTP %d; '
-                        'использую pause/resume (fallback на 404)',
+            log.warning('[%s] Версия qB WebAPI не определена (HTTP %d): '
+                        'Для остановки и запуска раздач hashd сначала '
+                        'пробует команды qBittorrent 4.x.',
                         self.config.label, code)
             return
         text = raw.decode('ascii', errors='replace').strip()
         m = re.match(r'v?(\d+)\.(\d+)\.(\d+)', text)
         if not m:
-            log.warning('[%s] WebAPI версия: неверный формат %r; '
-                        'использую pause/resume (fallback на 404)',
+            log.warning('[%s] Версия qB WebAPI не распознана (%r): Для '
+                        'остановки и запуска раздач hashd сначала пробует '
+                        'команды qBittorrent 4.x.',
                         self.config.label, text[:50])
             return
         version = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
@@ -850,15 +790,15 @@ class TorrentClient:
             # иначе клиент падает. Опция client_requests_per_second
             # игнорируется.
             if self._rate.interval != 1.0:
-                log.warning('[%s] qBittorrent WebAPI %d.%d.%d < 2.11.0: '
-                            'принудительно client_requests_per_second=1 '
-                            '(старые версии падают при более высоком rate)',
+                log.warning('[%s] qBittorrent 4.x (qB WebAPI %d.%d.%d): Не '
+                            'больше 1 запроса в секунду вместо '
+                            'client_requests_per_second, иначе такие '
+                            'клиенты падают.',
                             self.config.label, *version)
             self._rate = RateLimiter(1.0)
-        log.info('[%s] qBittorrent WebAPI %d.%d.%d → эндпоинты %s',
+        log.info('[%s] qB WebAPI %d.%d.%d (qBittorrent %s).',
                  self.config.label, *version,
-                 'stop/start (5.x+)' if self._use_new_endpoints
-                 else 'pause/resume (4.x)')
+                 '5.x и новее' if self._use_new_endpoints else '4.x')
 
     def _choose_endpoints(self) -> bool:
         """True = stop/start, False = pause/resume."""
@@ -897,14 +837,14 @@ class TorrentClient:
             return json.loads(raw)
         except (ValueError, UnicodeError):
             raise RequestError(f'qBittorrent [{self.config.label}]: '
-                               f'неверный JSON от {path}: {raw[:200]!r}') from None
+                               f'Неверный ответ на {path}: {raw[:200]!r}') from None
 
     def all_torrents(self) -> list[Torrent]:
         """Все торренты клиента в любом состоянии (только чтение)."""
         rows = self._get_json('torrents/info')
         if not isinstance(rows, list):
             raise RequestError(f'qBittorrent [{self.config.label}]: '
-                               f'torrents/info вернул не список.')
+                               f'Неверный ответ на torrents/info.')
         result: list[Torrent] = []
         for row in rows:
             if not isinstance(row, dict):
@@ -992,8 +932,9 @@ class TorrentClient:
                 if self._use_new_endpoints != use_new:
                     version = ('.'.join(map(str, self._webapi_version))
                                if self._webapi_version else '?')
-                    log.warning('[%s] qBittorrent: работает %s, не %s '
-                                '(WebAPI %s) — кеширую выбор',
+                    log.warning('[%s] qBittorrent принимает команды %s, '
+                                'а не %s (qB WebAPI %s): Дальше hashd '
+                                'использует их.',
                                 self.config.label,
                                 'stop/start' if use_new else 'pause/resume',
                                 'pause/resume' if use_new else 'stop/start',
@@ -1041,19 +982,19 @@ class TorrentClient:
             except (KeyError, TypeError, ValueError):
                 raise RequestError('qBittorrent вернул неверный размер файла.') from None
             if name in result and result[name][0] != size:
-                raise RequestError('qBittorrent вернул дублирующиеся имена '
-                                   'файлов с разными размерами.')
+                raise RequestError('qBittorrent показал один файл раздачи '
+                                   'дважды, с разными размерами.')
             progress_raw = row.get('progress')
             is_seed = row.get('is_seed')
             if progress_raw is not None:
                 try:
                     complete = float(progress_raw) >= 1.0
                 except (TypeError, ValueError):
-                    raise RequestError('qBittorrent вернул неверный progress.') from None
+                    raise RequestError('qBittorrent вернул неверный прогресс файла.') from None
             elif is_seed is not None:
                 complete = bool(is_seed)
             else:
-                raise RequestError('qBittorrent не сообщил о завершённости файла.')
+                raise RequestError('qBittorrent не сообщил, скачан ли файл целиком.')
             if name in result:
                 # Одно имя и один размер дважды (бывает в старых торрентах):
                 # это один и тот же файл на диске.
@@ -1073,7 +1014,8 @@ class TorrentClient:
                 priority = int(row.get('priority', 1))
                 progress = float(row.get('progress', 0.0))
             except (KeyError, TypeError, ValueError):
-                raise RequestError('qBittorrent вернул неверный размер файла.') from None
+                raise RequestError('qBittorrent вернул неверные данные файла '
+                                   '(Размер, приоритет или прогресс).') from None
             if not isinstance(name, str) or not name:
                 raise RequestError('qBittorrent вернул пустое имя файла.')
             if priority != 0:
@@ -1089,30 +1031,8 @@ class TorrentClient:
         if code != 200:
             self._raise_http('export', 'torrents/export', code, raw)
         if not raw:
-            raise RequestError('qBittorrent export: пустой ответ.')
+            raise RequestError('qBittorrent отдал пустой .torrent.')
         return raw
-
-    def add_tags(self, torrent: Torrent, tags: list[str]) -> None:
-        if not tags:
-            return
-        self._rate.wait()
-        code, raw, _ = self._request_with_login(
-            'POST', 'torrents/addTags',
-            form={'hashes': torrent.client_hash, 'tags': ','.join(tags)},
-        )
-        if code not in (200, 204):
-            self._raise_http('addTags', 'torrents/addTags', code, raw)
-
-    def remove_tags(self, torrent: Torrent, tags: list[str]) -> None:
-        if not tags:
-            return
-        self._rate.wait()
-        code, raw, _ = self._request_with_login(
-            'POST', 'torrents/removeTags',
-            form={'hashes': torrent.client_hash, 'tags': ','.join(tags)},
-        )
-        if code not in (200, 204):
-            self._raise_http('removeTags', 'torrents/removeTags', code, raw)
 
     def tag_hashes(self, hashes: list[str], tags: list[str],
                    add: bool) -> None:
@@ -1134,7 +1054,7 @@ class TorrentClient:
         rows = self._get_json('torrents/tags')
         if not isinstance(rows, list):
             raise RequestError(f'qBittorrent [{self.config.label}]: '
-                               f'torrents/tags вернул не список.')
+                               f'Неверный ответ на torrents/tags.')
         return [str(x) for x in rows if isinstance(x, str)]
 
     def delete_tags(self, tags: list[str]) -> None:

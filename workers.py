@@ -19,8 +19,6 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger('hashd')
-EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
-_WIN_LONG_PATH_THRESHOLD = 240
 
 _INVISIBLE = re.compile(r'[\u200b-\u200f\u202a-\u202e\u2060\ufeff\u00ad]')
 _TYPO_DASH = re.compile(r'[\u2012\u2013\u2014\u2015\u2212]')
@@ -33,10 +31,6 @@ def _normalize_for_match(s: str) -> str:
     s = _TYPO_DASH.sub('_', s)
     s = _WIN_INVALID.sub('_', s)
     return s
-
-
-class HashFatalError(ValueError):
-    pass
 
 
 def long_path(p: Path) -> Path:
@@ -91,7 +85,7 @@ def resolve_disk_readers(config) -> dict[str, int]:
     for location, readers in getattr(config, 'disk_readers', {}).items():
         dev = disk_location_device(location)
         if dev == 'default' and os.name != 'nt':
-            log.warning('[disks] %s: папка недоступна — строка пропущена.',
+            log.warning('[disks] %s: Папка недоступна, строка не учтена.',
                         location)
             continue
         result[dev] = readers
@@ -126,8 +120,8 @@ def _resolve_file_state(
     fstat = os.fstat(src.fileno())
     if not stat.S_ISREG(fstat.st_mode):
         return None, (
-            f'Не обычный файл (mode=0o{fstat.st_mode:o}, '
-            f'ожидалось {expected_size} байт): {open_path}'), False
+            f'На месте файла папка или особый файл (Ожидался обычный файл '
+            f'{expected_size} байт): {open_path}'), False
 
     stat_now = _stat_or_none(open_path)
     stat_now_repr = (f'osstat={stat_now.st_size}'
@@ -146,9 +140,9 @@ def _resolve_file_state(
         # решение примет qBittorrent. Не засоряем консоль на каждой
         # такой раздаче.
         log.debug(
-            '[%s] файл больше ожидаемого: expected=%d, osstat=%d, '
-            'читаем первые %d байт: %s',
-            info_hash[:12], expected_size, stat_now.st_size,
+            '[%s] Файл больше, чем в торренте (%d байт вместо %d), '
+            'читаются первые %d байт: %s',
+            info_hash[:12], stat_now.st_size, expected_size,
             expected_size, open_path)
         return stat_now, '', True
 
@@ -164,17 +158,19 @@ def _resolve_file_state(
             return st, '', False
         if st.st_size > expected_size:
             log.debug(
-                '[%s] файл больше ожидаемого: expected=%d, osstat=%d, '
-                'читаем первые %d байт: %s',
-                info_hash[:12], expected_size, st.st_size,
+                '[%s] Файл больше, чем в торренте (%d байт вместо %d), '
+                'читаются первые %d байт: %s',
+                info_hash[:12], st.st_size, expected_size,
                 expected_size, open_path)
             return st, '', True
 
+    log.debug('[%s] Файл меньше, чем в торренте (expected=%d, fstat=%d, '
+              '%s, mtime_ns=%d, ctime_ns=%d): %s',
+              info_hash[:12], expected_size, fstat.st_size, stat_now_repr,
+              stat_now.st_mtime_ns, stat_now.st_ctime_ns, open_path)
     return None, (
-        f'Файл меньше ожидаемого: expected={expected_size}, '
-        f'fstat={fstat.st_size}, {stat_now_repr}, '
-        f'mtime_ns={stat_now.st_mtime_ns}, '
-        f'ctime_ns={stat_now.st_ctime_ns}: {open_path}'), False
+        f'Файл меньше, чем в торренте ({stat_now.st_size} байт вместо '
+        f'{expected_size}): {open_path}'), False
 
 
 # --- Модели -------------------------------------------------------------
@@ -243,10 +239,10 @@ class TorrentWorker(threading.Thread):
         try:
             self._loop()
         except Exception as exc:
-            log.exception('[%s] воркер упал: %s', self.device, exc)
+            log.exception('[%s] Сбой потока чтения диска: %s', self.device, exc)
             try:
                 self.results.put(FileResult('', '', 0,
-                                            error=f'воркер {self.device} упал: {exc}'),
+                                            error=f'Сбой потока чтения диска {self.device}: {exc}'),
                                  timeout=5)
             except queue.Full:
                 pass
@@ -264,12 +260,12 @@ class TorrentWorker(threading.Thread):
             except KeyboardInterrupt:
                 return
             except Exception as exc:
-                log.exception('[%s] %s: непойманная ошибка: %s',
+                log.exception('[%s] %s: Сбой при проверке раздачи: %s',
                               self.device, task.info_hash[:12], exc)
                 try:
                     self.results.put(TorrentResult(
                         task.info_hash, pieces_ok=False, corrupted=-1, n_pieces=0,
-                        error=f'worker: {exc}'), timeout=5)
+                        error=f'Сбой потока чтения: {exc}'), timeout=5)
                 except queue.Full:
                     pass
 
@@ -337,12 +333,12 @@ class TorrentWorker(threading.Thread):
                             file_error = f'Файл не найден: {ft.absolute_path}'
                             file_fatal = True
                         except OSError as exc:
-                            file_error = f'Не открыть файл ({type(exc).__name__}): {exc}'
+                            file_error = f'Не удалось открыть файл ({type(exc).__name__}): {exc}'
                     else:
                         file_error = f'Файл не найден: {ft.absolute_path}'
                         file_fatal = True
                 except OSError as exc:
-                    file_error = f'Не открыть файл ({type(exc).__name__}): {exc}'
+                    file_error = f'Не удалось открыть файл ({type(exc).__name__}): {exc}'
 
                 if not file_error:
                     try:
@@ -363,8 +359,8 @@ class TorrentWorker(threading.Thread):
                                                          ft.size - read))
                                     if not chunk:
                                         raise OSError(
-                                            'Файл закончился раньше '
-                                            'ожидаемого во время хэширования.')
+                                            'Файл стал короче во время '
+                                            'чтения.')
                                     sha.update(chunk)
                                     read += len(chunk)
                                     if piece_length > 0:
@@ -385,8 +381,9 @@ class TorrentWorker(threading.Thread):
                                             st.st_mtime_ns, st.st_ctime_ns)
                                 if norm_sig(before) != norm_sig(after):
                                     file_error = (
-                                        'Файл изменился во время хэширования; '
-                                        'хэш отброшен.')
+                                        'Файл изменился во время чтения, хэш '
+                                        'не сохранён (Повтор в следующей '
+                                        'попытке).')
                                 else:
                                     result_sha = sha.hexdigest()
                     except (OSError, ValueError) as exc:
@@ -436,7 +433,8 @@ class TorrentWorker(threading.Thread):
                 n_pieces=n_pieces, error=file_fatal_err))
             return
         if retryable_err_count > 0:
-            log.debug('[%s] retryable errors (%d), TorrentResult не отправлен',
+            log.debug('[%s] Ошибок чтения с повтором: %d — Итог проверки '
+                      'раздачи отложен до повтора.',
                       h[:12], retryable_err_count)
             return
         self._put_torrent(TorrentResult(
@@ -527,7 +525,7 @@ class TorrentFeeder(threading.Thread):
                 if after is None:
                     return
         except Exception as exc:
-            log.exception('[%s] feeder упал: %s', self.device, exc)
+            log.exception('[%s] Сбой подачи раздач на чтение: %s', self.device, exc)
         finally:
             for _ in range(self.num_workers):
                 try:
