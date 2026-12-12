@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import re
 import stat
-import time
 from typing import Any
 
 from config import fmt_ts

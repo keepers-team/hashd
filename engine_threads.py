@@ -205,7 +205,8 @@ class TagReconcileThread(threading.Thread):
       2. `_check_redownloads` — проверяет завершившиеся перекачки.
          Если хотя бы одна завершилась → будит основной цикл.
       3. `_promote_healthy` — Verified раздачам, все хэши которых
-         приняты Keepers API после полной проверки.
+         приняты Keepers API после полной проверки (до 1000 за раз;
+         больше — ставит основной проход, с полосой на экране).
       4. `_reconcile_tags` для раздач в перепроверке и в перекачке.
     """
     def __init__(self, hasher: 'Hasher', stop: threading.Event):
@@ -241,7 +242,7 @@ class TagReconcileThread(threading.Thread):
 
                 # 3. Раздачи, все хэши которых приняты Keepers API после
                 #    полной проверки, получают Verified.
-                self.hasher._promote_healthy()
+                self.hasher._promote_healthy(background=True)
 
                 # 4. Метки раздач в перепроверке и в перекачке.
                 active = set(self.hasher.state.torrents_by_status('recheck'))

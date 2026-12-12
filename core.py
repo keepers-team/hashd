@@ -13,10 +13,13 @@ import re
 import socket
 import threading
 import time
-from typing import Any
+from typing import Any, TYPE_CHECKING
 import urllib.error
 import urllib.parse
 import urllib.request
+
+if TYPE_CHECKING:
+    from config import ClientConfig
 
 
 log = logging.getLogger('hashd')
@@ -1124,6 +1127,15 @@ class TorrentClient:
         if code not in (200, 204):
             self._raise_http('addTags' if add else 'removeTags', path,
                              code, raw)
+
+    def tag_list(self) -> list[str]:
+        """Список меток клиента (torrents/tags), с метками без раздач."""
+        self._rate.wait()
+        rows = self._get_json('torrents/tags')
+        if not isinstance(rows, list):
+            raise RequestError(f'qBittorrent [{self.config.label}]: '
+                               f'torrents/tags вернул не список.')
+        return [str(x) for x in rows if isinstance(x, str)]
 
     def delete_tags(self, tags: list[str]) -> None:
         """Удалить имена меток из списка меток клиента (только пустые —

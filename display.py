@@ -42,6 +42,30 @@ def format_eta(seconds: float) -> str:
     return f'{s // 3600}ч {(s % 3600) // 60}м'
 
 
+def format_clock(seconds: float) -> str:
+    """Обратный отсчёт: 42:15 или 1:02:15."""
+    s = max(0, int(seconds + 0.999))
+    h, rest = divmod(s, 3600)
+    m, sec = divmod(rest, 60)
+    return f'{h}:{m:02d}:{sec:02d}' if h else f'{m}:{sec:02d}'
+
+
+def format_span(seconds: float) -> str:
+    """Длительность словами: 45 с, 3 мин 10 с, 1 ч 12 мин, 2 д 16 ч."""
+    s = max(0, int(seconds))
+    if s < 60:
+        return f'{s} с'
+    if s < 3600:
+        return f'{s // 60} мин {s % 60} с' if s % 60 else f'{s // 60} мин'
+    if s < 86400:
+        return f'{s // 3600} ч {(s % 3600) // 60} мин'
+    return f'{s // 86400} д {(s % 86400) // 3600} ч'
+
+
+def format_count(n: int) -> str:
+    return f'{n:,}'.replace(',', ' ')
+
+
 def truncate(text: str, n: int) -> str:
     if n <= 0 or not text:
         return ''
@@ -97,9 +121,12 @@ class HashLive:
         self._pending_upload = 0
         self._upload_threshold = 0
         self._broken_torrents = 0
+        self._redl_active = 0
+        self._redl_stall = 0.0
         self._recheck_pending = 0
         self._upload_busy = False
         self._upload_waiting_network = False
+        self._api_wait = ''
         self._errors: deque[str] = deque(maxlen=4)
         self._loading_active = False
         self._loading_step = ''
@@ -125,6 +152,11 @@ class HashLive:
         self._plan_total = 0
         self._plan_done = 0
         self._plan_start_ts = 0.0
+        # Шаг с известным числом элементов: полоса + ETA.
+        self._step: tuple[str, int, int, float, str] | None = None
+        # Ожидание: обратный отсчёт до момента (time.monotonic()).
+        self._wait: tuple[str, float, float, str] | None = None
+        self._wait_note = ''
 
     def register_device(self, device: str) -> DeviceProgress:
         with self._lock:
@@ -198,6 +230,32 @@ class HashLive:
         with self._lock:
             self._disc_active = False
 
+    def set_step(self, title: str, done: int, total: int, start_ts: float,
+                 unit: str = '') -> None:
+        with self._lock:
+            self._step = (title, done, total, start_ts, unit)
+
+    def clear_step(self) -> None:
+        with self._lock:
+            self._step = None
+
+    def set_wait(self, title: str, until: float, span: float,
+                 at_clock: str = '', note: str = '') -> None:
+        """Обратный отсчёт до until (time.monotonic()); span — полная
+        длина ожидания (для полосы); at_clock — «в 23:19»."""
+        with self._lock:
+            self._wait = (title, until, span, at_clock)
+            self._wait_note = note
+
+    def set_wait_note(self, note: str) -> None:
+        with self._lock:
+            self._wait_note = note
+
+    def clear_wait(self) -> None:
+        with self._lock:
+            self._wait = None
+            self._wait_note = ''
+
     def set_hash_total(self, files: int, bytes_: int) -> None:
         """Размер всей очереди хэширования (все диски).
 
@@ -248,9 +306,12 @@ class HashLive:
     def set_overall(self, *, hashed: int, uploaded: int, queue_files: int,
                     pending_upload: int, upload_threshold: int,
                     broken_torrents: int,
+                    redl_active: int = 0,
+                    redl_stall: float = 0.0,
                     recheck_pending: int = 0,
                     upload_busy: bool = False,
-                    upload_waiting_network: bool = False) -> None:
+                    upload_waiting_network: bool = False,
+                    api_wait: str = '') -> None:
         with self._lock:
             self._hashed = hashed
             self._uploaded = uploaded
@@ -258,9 +319,12 @@ class HashLive:
             self._pending_upload = pending_upload
             self._upload_threshold = upload_threshold
             self._broken_torrents = broken_torrents
+            self._redl_active = redl_active
+            self._redl_stall = redl_stall
             self._recheck_pending = recheck_pending
             self._upload_busy = upload_busy
             self._upload_waiting_network = upload_waiting_network
+            self._api_wait = api_wait
 
     def __rich_console__(self, console, options):
         with self._lock:
@@ -277,9 +341,12 @@ class HashLive:
             pending = self._pending_upload
             threshold = self._upload_threshold
             broken = self._broken_torrents
+            redl_active = self._redl_active
+            redl_stall = self._redl_stall
             recheck_pending = self._recheck_pending
             upload_busy = self._upload_busy
             waiting_network = self._upload_waiting_network
+            api_wait = self._api_wait
             errors = list(self._errors)
             recheck_shown = self._recheck_shown
             recheck_active = self._recheck_active
@@ -294,8 +361,20 @@ class HashLive:
             plan_start_ts = self._plan_start_ts
             disc = ((self._disc_done, self._disc_total, self._disc_seen,
                      self._disc_goal) if self._disc_active else None)
+            step = self._step
+            wait = self._wait
+            wait_note = self._wait_note
 
         yield Text(header, style='bold')
+
+        if step is not None:
+            yield Text()
+            yield self._render_step(*step)
+        if wait is not None:
+            yield Text()
+            yield self._render_wait(*wait)
+            if wait_note:
+                yield Text(f'  {wait_note}', style='dim')
 
         if disc is not None:
             yield Text()
@@ -328,18 +407,22 @@ class HashLive:
                 yield self._render_device(prog)
         yield Text()
         parts = [f'В очереди: {q_files} файлов',
-                 f'Хэшировано {hashed}, отправлено в API {uploaded}']
+                 f'Хэшировано {hashed}, отправлено в Keepers API {uploaded}']
         if pending == 0:
             parts.append('Ждут отправки: 0')
         elif upload_busy:
             if waiting_network:
-                parts.append(f'Ждём соединения с API ({pending})')
+                parts.append(f'{api_wait or "Keepers API не отвечает"} '
+                             f'({pending})')
             else:
                 parts.append(f'Отправка идёт ({pending})')
         else:
             parts.append(f'Ждут отправки: {pending} / {threshold}')
         if broken:
             parts.append(f'Broken: {broken}')
+        if redl_active:
+            parts.append(f'Перекачка: {redl_active}, без движения '
+                         f'{format_span(redl_stall)} из 5 д')
         # Клиент-чек: постоянный счётчик (status='recheck') + детали
         # активной фазы, если она идёт в этом проходе.
         if recheck_pending:
@@ -356,6 +439,41 @@ class HashLive:
         if errors:
             for err in errors:
                 yield Text(f'  ⚠ {err}', style='red')
+
+    @staticmethod
+    def _render_step(title: str, done: int, total: int, start_ts: float,
+                     unit: str) -> Text:
+        """Шаг с известным числом элементов: полоса, сколько, ETA."""
+        pct = done / max(1, total)
+        elapsed = max(0.0, time.monotonic() - start_ts)
+        if elapsed > 1.0 and 0 < done < total:
+            eta = f'ETA {format_eta((total - done) * elapsed / done)}'
+        elif done >= total:
+            eta = ''
+        else:
+            eta = 'ETA —'
+        count = f'{format_count(done)}/{format_count(total)}'
+        if unit:
+            count += f' {unit}'
+        return Text.assemble(
+            Text(f'{title}  ', style='bold cyan'),
+            _bar(pct, 22),
+            Text(f' {pct*100:5.1f}% ', style='bold'),
+            Text(f'{count}  ', style='dim'),
+            Text(eta, style='yellow'),
+        )
+
+    @staticmethod
+    def _render_wait(title: str, until: float, span: float,
+                     at_clock: str) -> Text:
+        """Ожидание: «Следующий проход через 42:15 [████░░] в 23:19»."""
+        left = max(0.0, until - time.monotonic())
+        pct = 1.0 - left / span if span > 0 else 1.0
+        parts = [Text(f'{title} {format_clock(left)} ', style='bold'),
+                 _bar(pct, 22)]
+        if at_clock:
+            parts.append(Text(f' в {at_clock}', style='dim'))
+        return Text.assemble(*parts)
 
     @staticmethod
     def _render_loading(done: int, total: int, step: str) -> Text:

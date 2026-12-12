@@ -1,6 +1,7 @@
 """Движок: discover → parse → plan → hash → redownload → recheck → upload."""
 from __future__ import annotations
 
+import configparser
 import hashlib
 import json
 import logging
@@ -15,7 +16,6 @@ from collections import deque
 from concurrent.futures import (
     ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED,
 )
-from pathlib import Path
 
 try:
     from rich.live import Live
@@ -23,8 +23,9 @@ except ImportError:
     Live = None  # type: ignore[assignment]
 
 from config import (
-    Config, DEFAULTS, fmt_ts, OLD_REDOWNLOADED_TAG, OLD_REDOWNLOADING_PART,
-    OLD_VERIFIED_TAG,
+    ClientChanges, compare_clients, Config, DEFAULTS, fmt_ts, to_log_tz,
+    OLD_REDOWNLOADED_TAG, OLD_REDOWNLOADING_PART, OLD_VERIFIED_TAG,
+    read_webtlo_clients, write_settings_clients,
 )
 from core import (
     RequestError, Http, Torrent, TorrentClient,
@@ -32,7 +33,7 @@ from core import (
     ERROR_STATES, is_workable, RUNNING_DL_STATES, STOPPED_PREFIXES,
     torrent_from_row, WAIT_STATES,
 )
-from display import format_bytes, HashLive
+from display import format_bytes, format_count, format_span, HashLive
 from engine_threads import BackupThread, UploadThread, TagReconcileThread
 from matcher import (
     analyze_piece_check_feasibility,
@@ -75,6 +76,9 @@ STALL_STEP_MAX_SECONDS = 2 * 3600
 # Раздача ждёт своё место (диск, папку, файлы): без перепроверки, пока
 # файлы не вернутся.
 PLACE_PROBLEMS = ('no_place', 'place', 'no_files')
+# Раздача, которой нет ни в одном клиенте: запись и хэши хранятся столько
+# дней (вернётся — файлы читать заново не нужно), потом удаляются.
+GONE_KEEP_DAYS = 14
 
 # Причины проблем — для waiting.log.
 PROBLEM_TEXT = {
@@ -136,6 +140,67 @@ def lower_priority() -> None:
         log.warning('Не удалось понизить приоритет ОС; ограничение скорости чтения действует.')
 
 
+class Step:
+    """Шаг с известным числом элементов: на экране полоса + ETA, в конце —
+    строка в hashd.log (сколько и за сколько). Пустой шаг не виден."""
+
+    def __init__(self, live: HashLive, title: str, total: int,
+                 unit: str = '') -> None:
+        self.live, self.title, self.total, self.unit = live, title, total, unit
+        self.done = 0
+        self.start = time.monotonic()
+        self._shown = 0.0
+
+    def __enter__(self) -> 'Step':
+        if self.total > 0:
+            self.live.set_step(self.title, 0, self.total, self.start,
+                               self.unit)
+        return self
+
+    def advance(self, n: int = 1) -> None:
+        self.done += n
+        now = time.monotonic()
+        if self.total > 0 and (now - self._shown >= 0.25
+                               or self.done >= self.total):
+            self._shown = now
+            self.live.set_step(self.title, min(self.done, self.total),
+                               self.total, self.start, self.unit)
+
+    def __exit__(self, exc_type, *_exc) -> bool:
+        if self.total > 0:
+            self.live.clear_step()
+            if exc_type is None:
+                log.info('%s: %s%s за %s.', self.title,
+                         format_count(self.done),
+                         f' {self.unit}' if self.unit else '',
+                         format_span(time.monotonic() - self.start),
+                         extra={'file_only': True})
+        return False
+
+
+class Timed:
+    """Шаг одним запросом (полосы нет): строка в начале и строка в конце —
+    что получилось и за сколько."""
+
+    def __init__(self, live: HashLive, title: str) -> None:
+        self.live, self.title = live, title
+        self.result = ''
+        self.start = time.monotonic()
+
+    def __enter__(self) -> 'Timed':
+        self.start = time.monotonic()
+        self.live.set_header(f'{self.title}…')
+        log.info('%s…', self.title)
+        return self
+
+    def __exit__(self, exc_type, *_exc) -> bool:
+        if exc_type is None:
+            took = format_span(time.monotonic() - self.start)
+            log.info('%s: %s.', self.title,
+                     f'{self.result}, {took}' if self.result else took)
+        return False
+
+
 # --- Hasher ------------------------------------------------------------
 
 class Hasher:
@@ -151,11 +216,8 @@ class Hasher:
         self._pass_wakeup = threading.Event()
         self.api = Http(config.api_url, config.api_timeout, str(config.user_id),
                         config.api_key, config.proxy.as_dict(), retries=0)
-        pool_size = max(16, config.plan_concurrency or 32)
-        self.clients = {c.id: TorrentClient(c, config.client_requests_per_second,
-                                            config.client_retry_backoff,
-                                            max_pool_size=pool_size)
-                        for c in config.clients}
+        self.clients = {c.id: self._make_client(c) for c in config.clients}
+        self._webtlo_error = ''
         self.live = HashLive(console)
         self._live_obj = Live(self.live, console=console,
                               refresh_per_second=DISPLAY_REFRESH_HZ, transient=False)
@@ -169,11 +231,19 @@ class Hasher:
         self._place_detail: dict[str, str] = {}
         # Раздачи, чьи файлы вернулись: перед перепроверкой — ещё раз смотрим.
         self._files_back: set[str] = set()
+        # Раздачи, вернувшиеся в клиент после «нет ни в одном клиенте»:
+        # быстрая проверка файлов (все на месте и нужного размера).
+        self._gone_back: set[str] = set()
         # Торрентов во всех клиентах в прошлый раз — цель полосы обнаружения.
         self._discover_goal = 0
         self._found: dict[str, list[Torrent]] = {}
         self._found_lock = threading.RLock()
         self._client_errors: dict[int, str] = {}
+        # Клиент не отвечает: с какого времени и когда предупредили.
+        self._down_since: dict[int, float] = {}
+        self._down_warned: dict[int, float] = {}
+        # Последняя строка клиента в hashd.log (пишется, когда изменилась).
+        self._client_lines: dict[int, str] = {}
         # Состояние qBittorrent прошлого обнаружения (для «много раздач
         # одного диска/клиента ушли в ошибку разом»).
         self._last_states: dict[str, str] = {}
@@ -186,6 +256,10 @@ class Hasher:
         self._upload_busy = False
         self._upload_force = False
         self._upload_waiting_network = False
+        # Keepers API не отвечает: с какого момента и когда повтор
+        # (time.monotonic(); 0 — отвечает).
+        self._api_down_since = 0.0
+        self._api_retry_at = 0.0
         self._upload_fatal = False
         self._batch_torrents_limit = config.upload_batch_torrents
         self._batch_files_limit = config.upload_batch_files
@@ -200,6 +274,8 @@ class Hasher:
         self._last_refresh_ts = 0.0
         self._cached_queue_files = 0
         self._cached_broken = 0
+        self._cached_redl = 0
+        self._cached_stall = 0.0
         self._cached_recheck = 0
         self._recheck_prefs_value: dict[int, int] = {}
         self._recheck_prefs_failed: set[int] = set()
@@ -373,7 +449,10 @@ class Hasher:
           'redownload' — проблема: перекачивается;
           'redownloaded' — проблема: перекачана (100%), ждёт полной
                          проверки hashd и приёма хэшей Keepers API;
-          'broken'     — проблема, hashd попробовал всё (или ждёт диск)."""
+          'broken'     — проблема, hashd попробовал всё (или ждёт диск);
+          'ok'         — полностью проверена, все хэши приняты Keepers
+                         API: Verified (держится всегда, снятая вручную
+                         или пропавшая при переносе — возвращается)."""
         if rec is None:
             return ''
         status, problem = rec['status'], rec['problem']
@@ -389,6 +468,8 @@ class Hasher:
             if rec['gave_up']:
                 return 'broken'
             return 'redownloaded' if problem == 'redownloaded' else 'recheck'
+        if status == 'done' and rec['checked_ok'] and rec['verified_at'] > 0:
+            return 'ok'
         return ''
 
     def _stage_tags(self, stage: str) -> tuple[set[str], set[str]]:
@@ -408,6 +489,8 @@ class Hasher:
             want = {b, rd}
         elif stage == 'broken':
             want = {b}
+        elif stage == 'ok':
+            want = {v}
         else:
             want = set()
         want.discard('')
@@ -419,34 +502,12 @@ class Hasher:
             drop.add(v)
         return want, drop
 
-    def _set_tag_for(self, t: Torrent, tag: str, add: bool) -> bool:
-        if not tag:
-            return True
-        client = self.clients.get(t.client_id)
-        if client is None:
-            return False
-        op = 'addTags' if add else 'removeTags'
-        last_exc: Exception | None = None
-        for attempt, delay in enumerate((0.0, 1.0, 3.0), start=1):
-            if delay > 0 and self.stop.wait(delay):
-                return False
-            try:
-                client.tag_hashes([t.client_hash], [tag], add)
-                return True
-            except RequestError as exc:
-                last_exc = exc
-                log.debug('[%s] %s %s (%s): попытка %d: %s',
-                          t.info_hash[:12], op, tag, client.config.label,
-                          attempt, exc)
-        log.warning('[%s] %s %s (%s) не удалось за 3 попытки: %s',
-                    t.info_hash[:12], op, tag, client.config.label, last_exc)
-        return False
-
-    def _reconcile_tags(self, hashes: set[str] | None = None) -> None:
-        """Метки !broken! / Recheck / Recheck + Redownload / Redownloaded —
-        по записи в базе (свежие метки берутся из qBittorrent); при
-        проблеме снимается Verified. Verified ставит _promote_healthy;
-        снятая вручную не возвращается."""
+    def _reconcile_tags(self, hashes: set[str] | None = None,
+                        step: str = '') -> None:
+        """Метки — по этапу раздачи в базе (свежие метки берутся из
+        qBittorrent, по 100 раздач): !broken! / Recheck / Recheck +
+        Redownload / Redownloaded при проблеме, Verified у проверенных.
+        step — заголовок полосы на экране (для больших наборов)."""
         with self._found_lock:
             if hashes is None:
                 present = list(self._present.items())
@@ -460,13 +521,24 @@ class Hasher:
                 if t.client_id not in client_errors:
                     by_client.setdefault(t.client_id, {})[h] = t
         added = removed = errors = 0
-        for cid, items in by_client.items():
-            client = self.clients.get(cid)
-            if client is None:
-                continue
+        total = sum(len(items) for items in by_client.values())
+        progress = Step(self.live, step, total if step else 0, 'раздач')
+        with progress:
+            for cid, items in by_client.items():
+                a, r, e = self._reconcile_client(cid, items, progress)
+                added, removed, errors = added + a, removed + r, errors + e
+        if added or removed or errors:
+            log.info('Метки: +%d, −%d, ошибок %d.', added, removed, errors)
+
+    def _reconcile_client(self, cid: int, items: dict[str, Torrent],
+                          progress: Step) -> tuple[int, int, int]:
+        added = removed = errors = 0
+        client = self.clients.get(cid)
+        if client is not None:
             hs = list(items)
             for i in range(0, len(hs), 100):
                 chunk = hs[i:i + 100]
+                progress.advance(len(chunk))
                 try:
                     rows = client.torrents_raw(
                         [items[h].client_hash for h in chunk])
@@ -508,8 +580,7 @@ class Hasher:
                                         client.config.label,
                                         'добавить' if add else 'снять',
                                         list(tags), exc)
-        if added or removed or errors:
-            log.info('Метки: +%d, −%d, ошибок %d.', added, removed, errors)
+        return added, removed, errors
 
     def _reconcile_all(self) -> None:
         """Раз за проход: метки всех раздач, у которых по данным
@@ -517,7 +588,9 @@ class Hasher:
         with self._found_lock:
             present = list(self._present.items())
             client_errors = set(self._client_errors)
-        recs = {r['info_hash']: r for r in self.state.all_records()}
+        with Timed(self.live, 'Метки: чтение базы') as timed:
+            recs = {r['info_hash']: r for r in self.state.all_records()}
+            timed.result = f'{format_count(len(recs))} записей'
         need: set[str] = set()
         for h, copies in present:
             want, drop = self._stage_tags(self._stage(recs.get(h)))
@@ -528,18 +601,13 @@ class Hasher:
                 if (want - actual) or (drop & actual):
                     need.add(h)
         if need:
-            self._reconcile_tags(need)
+            self._reconcile_tags(need, step='Метки')
 
-    TAGS_RENAMED_KEY = 'tags_renamed_v172'
+    TAGS_CLIENT_KEY = 'tags_v173_client_{}'
 
-    def _rename_old_tags(self) -> None:
-        """Один раз после перехода на v1.7.2: метки v1.7.1 получают новые
-        имена (verified → Verified, «!broken! + redownloading» →
-        «Recheck + Redownload»). Делается, когда доступны все клиенты.
-        Redownloaded v1.7.1 (история) не переименовывается: её снимает
-        _reconcile_all."""
-        if self.state.flag(self.TAGS_RENAMED_KEY):
-            return
+    def _old_tag_names(self) -> tuple[dict[str, str], dict[str, str]]:
+        """(старое имя → новое для переименования на раздачах,
+        старое имя → новое имя той же метки для списка меток клиента)."""
         cfg = self.config
         renames: dict[str, str] = {}
         if cfg.verified_tag != OLD_VERIFIED_TAG:
@@ -552,88 +620,151 @@ class Hasher:
         for old in olds:
             if old != cfg.redownloading_tag:
                 renames[old] = cfg.redownloading_tag
+        names = dict(renames)
+        if OLD_REDOWNLOADED_TAG != cfg.redownloaded_tag:
+            names[OLD_REDOWNLOADED_TAG] = cfg.redownloaded_tag
+        return renames, names
+
+    def _upgrade_client_tags(self) -> None:
+        """Метки v1.7.1 — по каждому клиенту отдельно, как только он
+        ответил (один раз на клиент, отметка в базе):
+          • verified → Verified, «!broken! + redownloading» →
+            «Recheck + Redownload» на раздачах;
+          • redownloaded (история v1.7.1) снимается с раздач — нужную
+            Redownloaded ставит сверка меток по этапу;
+          • старые имена удаляются из списка меток клиента. Переименованная
+            метка, отличающаяся от новой только регистром (verified →
+            Verified), удаляется, лишь если клиент показывает оба имени
+            отдельно (иначе это одна метка, и раздачи с ней остаются)."""
+        renames, names = self._old_tag_names()
         with self._found_lock:
             present = list(self._present.items())
             client_errors = set(self._client_errors)
-        if client_errors:
+        todo = [cid for cid in sorted(self.clients)
+                if cid not in client_errors
+                and not self.state.flag(self.TAGS_CLIENT_KEY.format(cid))]
+        if not todo:
             return
-        ok = True
-        total = 0
-        for cid, client in self.clients.items():
-            jobs: dict[str, list[str]] = {}
-            for _h, copies in present:
-                for t in copies:
-                    if t.client_id != cid:
-                        continue
-                    for old in self._tag_set(t.tags) & renames.keys():
-                        jobs.setdefault(old, []).append(t.client_hash)
-            for old, chs in jobs.items():
-                new = renames[old]
-                try:
-                    for i in range(0, len(chs), 100):
-                        part = chs[i:i + 100]
-                        # Сначала снять старую, потом поставить новую:
-                        # клиент, где метки без учёта регистра, иначе
-                        # снял бы и новую.
-                        client.tag_hashes(part, [old], False)
-                        client.tag_hashes(part, [new], True)
-                    total += len(chs)
-                    log.info('[%s] метка «%s» → «%s»: %d раздач.',
-                             client.config.label, old, new, len(chs))
-                except RequestError as exc:
-                    ok = False
-                    log.warning('[%s] переименование метки «%s» → «%s»: %s',
-                                client.config.label, old, new, exc)
-            # Пустые старые имена убираются из списка меток клиента. Имена,
-            # отличающиеся от новых только регистром, не удаляются:
-            # клиент без учёта регистра удалил бы и новую.
-            stale = [old for old, new in renames.items()
-                     if old.casefold() != new.casefold()]
-            if ok and stale:
-                try:
-                    client.delete_tags(stale)
-                except RequestError as exc:
-                    log.debug('[%s] deleteTags %s: %s',
-                              client.config.label, stale, exc)
-        if ok:
-            self.state.set_flag(self.TAGS_RENAMED_KEY)
-            if total:
-                log.info('Метки v1.7.1 переименованы: %d раздач.', total)
+        wanted = set(todo)
+        by_client: dict[int, list[Torrent]] = {}
+        for _h, copies in present:
+            for t in copies:
+                if t.client_id in wanted:
+                    by_client.setdefault(t.client_id, []).append(t)
+        with Step(self.live, 'Метки v1.7.1 → новые имена', len(todo),
+                  'клиентов') as step:
+            for cid in todo:
+                self._upgrade_one_client(cid, by_client.get(cid, []),
+                                         renames, names)
+                step.advance()
 
-    def _promote_healthy(self) -> int:
+    def _upgrade_one_client(self, cid: int, torrents: list[Torrent],
+                            renames: dict[str, str],
+                            names: dict[str, str]) -> None:
+        client = self.clients[cid]
+        label = client.config.label
+        jobs: dict[str, list[str]] = {}
+        for t in torrents:
+            for old in self._tag_set(t.tags) & names.keys():
+                jobs.setdefault(old, []).append(t.client_hash)
+        ok = True
+        renamed = dropped = 0
+        for old, chs in jobs.items():
+            new = renames.get(old, '')
+            try:
+                for i in range(0, len(chs), 100):
+                    part = chs[i:i + 100]
+                    # Сначала снять старую, потом поставить новую: клиент,
+                    # где метки без учёта регистра, иначе снял бы и новую.
+                    client.tag_hashes(part, [old], False)
+                    if new:
+                        client.tag_hashes(part, [new], True)
+                if new:
+                    renamed += len(chs)
+                else:
+                    dropped += len(chs)
+            except RequestError as exc:
+                ok = False
+                log.warning('[%s] метка «%s»%s: %s', label, old,
+                            f' → «{new}»' if new else ' (снять)', exc)
+        deleted: list[str] = []
+        if ok:
+            try:
+                listed = set(client.tag_list())
+                for old, new in names.items():
+                    if old not in listed:
+                        continue
+                    if (old in renames and old.casefold() == new.casefold()
+                            and new not in listed):
+                        # Клиент без учёта регистра: verified и Verified —
+                        # одна метка, раздачи с ней остаются.
+                        continue
+                    deleted.append(old)
+                if deleted:
+                    client.delete_tags(deleted)
+            except RequestError as exc:
+                ok = False
+                log.warning('[%s] список меток: %s', label, exc)
+        if not ok:
+            return  # снова в следующий проход
+        self.state.set_flag(self.TAGS_CLIENT_KEY.format(cid))
+        if renamed or dropped or deleted:
+            parts = []
+            if renamed:
+                parts.append(f'переименованы у {renamed} раздач')
+            if dropped:
+                parts.append(f'redownloaded снята с {dropped} раздач')
+            if deleted:
+                parts.append('из списка меток удалены: '
+                             + ', '.join(f'«{x}»' for x in sorted(deleted)))
+            log.info('[%s] метки v1.7.1: %s.', label, '; '.join(parts))
+
+    # Фоновый поток не ставит Verified большими партиями: их ставит
+    # основной проход, с полосой на экране.
+    BACKGROUND_PROMOTE_MAX = 1000
+
+    def _promote_healthy(self, background: bool = False) -> int:
         """Раздача прошла полную проверку, и все её хэши приняты Keepers
-        API → Verified, проблема снята (снимаются и её метки, в том числе
-        Redownloaded). Verified ставится один раз за «здоровый» период."""
+        API → этап «ok» (Verified), проблема снята (снимаются и её метки,
+        в том числе Redownloaded). Метки ставятся пачками по 100."""
         if not self._healthy_lock.acquire(blocking=False):
             return 0
         try:
-            cfg = self.config
-            n = 0
-            for r in self.state.healthy_candidates():
+            rows = self.state.healthy_candidates()
+            if not rows or (background
+                            and len(rows) > self.BACKGROUND_PROMOTE_MAX):
+                return 0
+            items: list[tuple[str, bool]] = []
+            info: dict[str, tuple[Torrent, str]] = {}
+            for r in rows:
                 h = r['info_hash']
+                if r['problem'] in PLACE_PROBLEMS:
+                    continue  # ждёт свои файлы: решает _scan_problems
                 t = self._copy(h)
                 if t is None or not t.complete or t.state in ERROR_STATES:
                     continue
-                tags_ok = True
-                if (r['verified_at'] == 0 and cfg.verified_tag_enabled
-                        and cfg.verified_tag):
-                    tags_ok = self._set_tag_for(t, cfg.verified_tag, True)
-                if not tags_ok:
-                    continue
-                if not self.state.promote(h, verified=r['verified_at'] == 0):
-                    # Основной проход тем временем нашёл новую проблему:
-                    # метки — по её этапу (Verified снимется).
-                    self._reconcile_tags(hashes={h})
-                    continue
-                if r['problem']:
-                    self._reconcile_tags(hashes={h})
-                    redownloaded = r['problem'] == 'redownloaded'
+                items.append((h, r['verified_at'] == 0))
+                info[h] = (t, r['problem'])
+            promoted: list[str] = []
+            with Step(self.live, 'Verified', 0 if background else len(items),
+                      'раздач') as step:
+                for i in range(0, len(items), 1000):
+                    part = items[i:i + 1000]
+                    promoted += self.state.promote_many(part)
+                    step.advance(len(part))
+            if not promoted:
+                return 0
+            self._reconcile_tags(hashes=set(promoted),
+                                 step='' if background else 'Verified: метки')
+            for h in promoted:
+                t, problem = info[h]
+                if problem:
+                    redownloaded = problem == 'redownloaded'
                     log.info('Раздача «%s» (%s, %s) снова в порядке%s.',
                              t.name, self._client_label(t.client_id), h,
                              ' (перекачана)' if redownloaded else '')
                     self._story(h, 'ok', t, redownloaded=redownloaded)
-                n += 1
-            return n
+            return len(promoted)
         finally:
             self._healthy_lock.release()
 
@@ -689,6 +820,15 @@ class Hasher:
         except RequestError as exc:
             log.warning('Перепроверка: «%s» — не удалась: %s', t.name, exc)
 
+    def _api_wait_text(self) -> str:
+        """«Keepers API не отвечает · ждём 1 ч 12 мин · повтор через 45 с»."""
+        if not (self._upload_waiting_network and self._api_down_since):
+            return ''
+        now = time.monotonic()
+        return (f'Keepers API не отвечает · ждём '
+                f'{format_span(now - self._api_down_since)} · повтор через '
+                f'{format_span(max(0.0, self._api_retry_at - now))}')
+
     def _refresh_overall(self, force: bool = False) -> None:
         now = time.monotonic()
         if not force and now - self._last_refresh_ts < REFRESH_TTL_SECONDS:
@@ -699,14 +839,18 @@ class Hasher:
                 pending_upload=self._c_pending,
                 upload_threshold=self.config.upload_threshold,
                 broken_torrents=self._cached_broken,
+                redl_active=self._cached_redl,
+                redl_stall=self._cached_stall,
                 recheck_pending=self._cached_recheck,
                 upload_busy=self._upload_busy,
                 upload_waiting_network=self._upload_waiting_network,
+                api_wait=self._api_wait_text(),
             )
             return
         self._last_refresh_ts = now
         self._cached_queue_files = self.state.queue_count()
-        self._cached_broken = self.state.broken_count()
+        (self._cached_broken, self._cached_redl,
+         self._cached_stall) = self.state.broken_split()
         self._cached_recheck = self.state.recheck_count()
         self.live.set_overall(
             hashed=self._c_hashed,
@@ -715,9 +859,12 @@ class Hasher:
             pending_upload=self._c_pending,
             upload_threshold=self.config.upload_threshold,
             broken_torrents=self._cached_broken,
+            redl_active=self._cached_redl,
+            redl_stall=self._cached_stall,
             recheck_pending=self._cached_recheck,
             upload_busy=self._upload_busy,
             upload_waiting_network=self._upload_waiting_network,
+            api_wait=self._api_wait_text(),
         )
 
     def _should_recheck(self, info_hash: str) -> bool:
@@ -736,8 +883,12 @@ class Hasher:
     # --- Стартовая загрузка БД с прогрессом -----------------------------
 
     def _load_database(self) -> None:
-        log.info('Загрузка базы данных…')
-        self.live.set_header('Загрузка базы данных…')
+        with Timed(self.live, 'Загрузка базы данных') as timed:
+            self._load_database_inner()
+            timed.result = (f'{format_count(self._c_hashed)} хэшей, '
+                            f'{format_count(self._c_pending)} ждут отправки')
+
+    def _load_database_inner(self) -> None:
 
         self.live.set_loading('Чтение счётчиков', 0, 3)
         hashed, uploaded, pending = self.state.counts()
@@ -816,8 +967,12 @@ class Hasher:
                     label = self.clients[cid].config.label
                     if err:
                         client_errors[cid] = err
-                        log.warning('[%s] клиент недоступен: %s', label, err)
+                        self._client_down(cid, label, err)
                         continue
+                    if (self._down_since.pop(cid, None)
+                            or self.state.get_int(f'client_down_{cid}')):
+                        self.state.set_value(f'client_down_{cid}', '0')
+                        log.info('[%s] клиент снова отвечает.', label)
                     n_work = n_err = n_wait = n_incomplete = 0
                     for t in items:
                         present.setdefault(t.info_hash, []).append(t)
@@ -841,11 +996,14 @@ class Hasher:
                     totals['incomplete'] += n_incomplete
                     totals['err'] += n_err
                     totals['wait'] += n_wait
-                    # Строка клиента на экране — только если есть что смотреть
-                    # (раздачи с ошибкой); полный список — в hashd.log.
-                    log.info('[%s] %d торрентов: %s.', label, len(items),
-                             ', '.join(parts),
-                             extra={} if n_err else {'file_only': True})
+                    # Строка клиента — при первом проходе и когда числа
+                    # изменились; на экране — только если есть раздачи с
+                    # ошибкой, полный список — в hashd.log.
+                    line = f'{len(items)} торрентов: {", ".join(parts)}'
+                    if self._client_lines.get(cid) != line:
+                        self._client_lines[cid] = line
+                        log.info('[%s] %s.', label, line,
+                                 extra={} if n_err else {'file_only': True})
         finally:
             self.live.clear_discover()
         if client_errors and len(client_errors) == len(self.clients):
@@ -871,6 +1029,117 @@ class Hasher:
             self._discover_goal = seen
             self.state.set_value('discover_total', str(seen))
 
+    def _make_client(self, c) -> TorrentClient:
+        return TorrentClient(c, self.config.client_requests_per_second,
+                             self.config.client_retry_backoff,
+                             max_pool_size=max(
+                                 16, self.config.plan_concurrency or 32))
+
+    # --- Клиенты следуют за WebTLO ---------------------------------------
+
+    CLIENT_IDS_KEY = 'v173_client_ids'
+
+    def _follow_webtlo(self) -> None:
+        """Каждый проход: клиенты qBittorrent из config.ini WebTLO (если он
+        рядом со скриптом) → клиенты hashd и settings.ini. Новый — добавлен,
+        изменённый (адрес, логин, пароль, имя) — обновлён, убранный —
+        убран; его раздачи, найденные в других клиентах, переходят туда,
+        остальные хранятся GONE_KEEP_DAYS дней. Первый раз номера клиентов
+        hashd переходят на id WebTLO (сопоставление по адресу)."""
+        cfg = self.config
+        path = cfg.webtlo_path
+        if path is None or cfg.settings_path is None or not path.exists():
+            return
+        try:
+            fresh = read_webtlo_clients(path)
+        except (OSError, ValueError, configparser.Error) as exc:
+            if self._webtlo_error != str(exc):
+                self._webtlo_error = str(exc)
+                log.warning('config.ini WebTLO не прочитан (%s): клиенты '
+                            'hashd без изменений.', exc)
+            return
+        self._webtlo_error = ''
+        if not fresh:
+            return
+        first = not self.state.flag(self.CLIENT_IDS_KEY)
+        changes = compare_clients(cfg.clients, fresh, address_first=first)
+        if changes.any:
+            self._apply_client_changes(changes, first)
+        if first:
+            self.state.set_flag(self.CLIENT_IDS_KEY)
+
+    def _apply_client_changes(self, ch: ClientChanges, first: bool) -> None:
+        cfg = self.config
+        write_settings_clients(cfg.settings_path, ch.clients, ch.remap)
+        moved = 0
+        if ch.remap:
+            moved = self.state.remap_clients(ch.remap)
+            for pm in cfg.path_maps:
+                pm.client_id = ch.remap.get(pm.client_id, pm.client_id)
+            cfg.roots = {ch.remap.get(k, k): v for k, v in cfg.roots.items()}
+        old = self.clients
+        fresh: dict[int, TorrentClient] = {}
+        for c in ch.clients:
+            prev = old.get(c.id)
+            fresh[c.id] = (prev if prev is not None and prev.config == c
+                           else self._make_client(c))
+        cfg.clients = list(ch.clients)
+        self.clients = fresh
+        with self._found_lock:
+            # Копии раздач со старыми номерами клиентов — до обнаружения.
+            self._present, self._found = {}, {}
+            self._client_errors = {}
+        for d in (self._down_since, self._down_warned, self._client_lines):
+            for cid in list(d):
+                if cid not in fresh:
+                    d.pop(cid, None)
+        if first and ch.remap:
+            log.info('Клиенты hashd пронумерованы по id WebTLO: изменено '
+                     '%d номеров (раздач в базе: %d; path-map и root — '
+                     'тоже).', len(ch.remap), moved)
+        for c in ch.added:
+            log.info('[%s] новый клиент в WebTLO — добавлен в hashd.',
+                     c.label)
+        for c, what in ch.changed:
+            log.info('[%s] изменён в WebTLO (%s) — настройки hashd '
+                     'обновлены.', c.label, ', '.join(what))
+        for c in ch.removed:
+            log.warning('[%s] убран из WebTLO — убран и из hashd. Его '
+                        'раздачи, найденные в других клиентах, переходят '
+                        'туда; остальные хранятся %d дней.', c.label,
+                        GONE_KEEP_DAYS)
+        log.info('settings.ini: клиенты обновлены по config.ini WebTLO.')
+
+    # Клиент в списке, но не отвечает: его раздачи не трогаем, пробуем
+    # каждый проход; на экране — когда перестал отвечать и раз в сутки.
+    CLIENT_DOWN_WARN_SECONDS = 24 * 3600
+
+    def _client_down(self, cid: int, label: str, err: str) -> None:
+        now = time.time()
+        since = self._down_since.get(cid)
+        if since is None:
+            # Не отвечал и до перезапуска hashd: время — из базы.
+            since = float(self.state.get_int(f'client_down_{cid}'))
+            if since:
+                self._down_since[cid] = since
+                self._down_warned.setdefault(cid, since)
+        if since is None or not since:
+            self._down_since[cid] = now
+            self._down_warned[cid] = now
+            self.state.set_value(f'client_down_{cid}', str(int(now)))
+            log.warning('[%s] клиент не отвечает: %s. Его раздачи не трогаем, '
+                        'пробуем каждый проход.', label, err)
+            return
+        if now - self._down_warned.get(cid, since) >= \
+                self.CLIENT_DOWN_WARN_SECONDS:
+            self._down_warned[cid] = now
+            log.warning('[%s] клиент не отвечает уже %s: %s. Проверьте его '
+                        'или уберите из WebTLO — тогда hashd уберёт его и '
+                        'из своих настроек.', label,
+                        format_span(now - since), err)
+        else:
+            log.debug('[%s] клиент не отвечает: %s', label, err)
+
     def _refresh_copy(self, t: Torrent) -> None:
         """Свежее состояние раздачи (после перепроверки или перекачки) —
         чтобы полная проверка hashd прошла в этом же проходе."""
@@ -893,42 +1162,56 @@ class Hasher:
 
     def _reset_completed_partial(self) -> list[str]:
         reset: list[str] = []
-        for h in self.state.torrents_by_status('done'):
-            t = self._working_copy(h)
-            if t is None or not t.complete:
-                continue
-            meta = self.state.load_torrent_piece_meta(h)
-            if not meta or meta[2] != -1:
-                continue
-            rec = self.state.record(h)
-            if rec is not None and rec['checked_ok']:
-                continue  # -1 после успешной перепроверки, не частичный
-            self.state.reset_partial_to_parsed(h)
-            reset.append(h)
+        done = self.state.torrents_by_status('done')
+        step = Step(self.live, 'Проверка докачанных', len(done), 'раздач')
+        with step:
+            for h in done:
+                step.advance()
+                if self._partial_done(h):
+                    self.state.reset_partial_to_parsed(h)
+                    reset.append(h)
         if reset:
             log.info('Докачано (partial → full): %d торрентов на piece-check.',
                      len(reset))
         return reset
 
+    def _partial_done(self, h: str) -> bool:
+        """Раздача хэширована неполной (-1) и теперь докачана."""
+        t = self._working_copy(h)
+        if t is None or not t.complete:
+            return False
+        meta = self.state.load_torrent_piece_meta(h)
+        if not meta or meta[2] != -1:
+            return False
+        rec = self.state.record(h)
+        # -1 после успешной перепроверки — не частичный.
+        return not (rec is not None and rec['checked_ok'])
+
     # --- Фаза 2: синхронизация БД ---------------------------------------
 
     def _sync_db(self) -> None:
-        """Новые раздачи — в базу; запись удаляется, только если раздачи
-        больше нет в её клиенте (в любом состоянии)."""
+        """Новые раздачи — в базу. Раздачи, которой нет ни в одном
+        клиенте, запись с хэшами хранится GONE_KEEP_DAYS дней (вернётся —
+        быстрая проверка файлов, хэши на месте); потом удаляется. Раздачи
+        недоступного клиента не трогаются."""
         if self._client_errors:
-            log.info('Синхронизация: недоступны %s; их торренты не удаляем.',
+            log.info('Синхронизация: недоступны %s; их торренты не трогаем.',
                      ', '.join(self._client_label(c)
                                for c in sorted(self._client_errors)))
+        with Timed(self.live, 'Синхронизация базы') as timed:
+            timed.result = self._sync_db_inner()
 
-        active_clients = {cid for cid in self.clients
-                          if cid not in self._client_errors}
+    def _sync_db_inner(self) -> str:
         existing = self.state.all_torrents_client_map()
+        gone_since = self.state.gone_map()
         with self._found_lock:
             present = dict(self._present)
         problem_tags = self._problem_tags()
         known_tags = problem_tags | self._history_tags()
 
-        gone: list[tuple[str, int]] = []
+        newly_gone: list[tuple[str, int]] = []
+        expired: list[str] = []
+        back: list[str] = []
         new_hashes: list[tuple[str, int]] = []
         forgotten: list[tuple[str, int, bool]] = []
         to_update: list[tuple[str, int]] = []
@@ -941,6 +1224,8 @@ class Hasher:
                 continue
             prev = existing.get(h)
             if prev is not None:
+                if h in gone_since:
+                    back.append(h)
                 if prev != t.client_id and prev not in {
                         c.client_id for c in present.get(h, [])}:
                     to_update.append((h, t.client_id))
@@ -957,26 +1242,44 @@ class Hasher:
                     self.config.broken_tag, self.config.recheck_tag}))
                 forgotten.append((h, t.client_id, redownloading))
 
+        keep_until = time.time() - GONE_KEEP_DAYS * 86400
         for h, cid in existing.items():
             if h in present:
+                continue
+            if h in gone_since:
+                if gone_since[h] < keep_until:
+                    expired.append(h)
                 continue
             if cid == 0:
                 protected_unknown += 1
                 continue
-            if cid not in active_clients:
+            if cid in self.clients and cid in self._client_errors:
+                # Клиент в списке, но не ответил: ждём его.
                 protected_by_client[cid] = protected_by_client.get(cid, 0) + 1
                 continue
-            gone.append((h, cid))
+            newly_gone.append((h, cid))
 
-        for h, cid in gone:
+        for h, cid in newly_gone:
             self._file_buffer.pop(h, None)
-            log.info('Торрент %s удалён из клиента %s; удаляем из БД.',
-                     h, self._client_label(cid))
-            self._story(h, 'gone_from_client')
+            self.state.mark_gone(h)
+            log.info('Торрент %s нет ни в одном клиенте (был в %s): запись и '
+                     'хэши хранятся %d дней.', h, self._client_label(cid),
+                     GONE_KEEP_DAYS, extra={'file_only': True})
+            self._story(h, 'gone_from_client', None,
+                        keep_days=GONE_KEEP_DAYS)
+        for h in expired:
+            log.info('Торрент %s: %d дней ни в одном клиенте — удалён из '
+                     'базы.', h, GONE_KEEP_DAYS, extra={'file_only': True})
+            self._story(h, 'deleted_after_gone', None)
             results_n, accepted_n, _q_n, _wb = self.state.delete_torrent(h)
             self._c_hashed -= results_n
             self._c_uploaded -= accepted_n
             self._c_pending -= (results_n - accepted_n)
+        if back:
+            self.state.unmark_gone(back)
+            self._gone_back.update(back)
+            for h in back:
+                self._story(h, 'back_in_client', None)
 
         if new_hashes:
             self.state.add_torrents_bulk(new_hashes)
@@ -992,20 +1295,31 @@ class Hasher:
         if to_update:
             self.state.update_torrents_client_bulk(to_update)
 
-        if gone or new_hashes or forgotten:
-            log.info('Синхронизация БД: +%d новых, +%d восстановлено, '
-                     '-%d удалено.', len(new_hashes), len(forgotten),
-                     len(gone))
-
         if protected_by_client or protected_unknown:
             parts = [f'{self._client_label(c)}: {n}'
                      for c, n in sorted(protected_by_client.items())]
             if protected_unknown:
                 parts.append(f'без client_id: {protected_unknown}')
             total = sum(protected_by_client.values()) + protected_unknown
-            log.info('Синхронизация: %d торрентов защищены от удаления '
-                     '(клиент не в конфиге или недоступен): %s.',
-                     total, ', '.join(parts))
+            log.info('Синхронизация: %d торрентов недоступных клиентов не '
+                     'трогаем: %s.', total, ', '.join(parts))
+
+        parts = []
+        if new_hashes:
+            parts.append(f'+{len(new_hashes)} новых')
+        if forgotten:
+            parts.append(f'+{len(forgotten)} восстановлено по меткам')
+        if back:
+            parts.append(f'{len(back)} вернулись в клиенты')
+        if to_update:
+            parts.append(f'{len(to_update)} перешли в другой клиент')
+        if newly_gone:
+            parts.append(f'{len(newly_gone)} нет ни в одном клиенте '
+                         f'(хранятся {GONE_KEEP_DAYS} дней)')
+        if expired:
+            parts.append(f'-{len(expired)} удалено (прошло '
+                         f'{GONE_KEEP_DAYS} дней)')
+        return ', '.join(parts) or 'без изменений'
 
     # --- Проблемы, которые видны по состоянию в qBittorrent --------------
 
@@ -1029,12 +1343,19 @@ class Hasher:
 
     def _scan_problems(self) -> None:
         """Раздачи в ошибке («Errored», «Missing files»), полные раздачи,
-        ставшие неполными, и раздачи с меткой проблемы."""
+        ставшие неполными, раздачи с меткой проблемы и проверенные
+        раздачи, чья папка сменилась (или что вернулись в клиент): все ли
+        файлы на месте и нужного размера."""
         with self._found_lock:
             hashes = list(self._present)
         if not hashes:
             self._last_states = {}
             return
+        with Step(self.live, 'Проверка состояния раздач', len(hashes),
+                  'раздач') as step:
+            self._scan_problems_inner(hashes, step)
+
+    def _scan_problems_inner(self, hashes: list[str], step: Step) -> None:
         recs = self.state.records(hashes)
         problem_tags = self._problem_tags()
         history_tags = self._history_tags()
@@ -1049,8 +1370,14 @@ class Hasher:
         back: dict[int, list[tuple[str, Torrent]]] = {}
         waiting: dict[int, list[tuple[Torrent, bool, int, int]]] = {}
         self._place_detail = {}
+        # Проверенные раздачи, чья папка сменилась или что вернулись в
+        # клиент; папки раздач для записи в базу.
+        moved: list[tuple[str, Torrent, object]] = []
+        paths: dict[str, str] = {}
+        gone_back, self._gone_back = self._gone_back, set()
 
         for h in hashes:
+            step.advance()
             t = self._copy(h)
             if t is None:
                 continue
@@ -1088,8 +1415,12 @@ class Hasher:
                 continue
 
             if problem in PLACE_PROBLEMS and t.complete:
-                # Раздача сама вернулась в обычное состояние (диск снова на
-                # месте): прежнее состояние, Verified — снова по правилу.
+                # Раздача в обычном состоянии. Файлы все на месте и нужного
+                # размера — прежнее состояние, Verified снова по правилу;
+                # нет — ждём дальше.
+                if not self._files_in_place(t):
+                    self._place_wait(h, t, rec, back, waiting)
+                    continue
                 self.state.clear_problem(h)
                 self._reconcile_tags(hashes={h})
                 log.info('Торрент %s «%s» (%s): снова в обычном состоянии.',
@@ -1123,6 +1454,12 @@ class Hasher:
                 continue
 
             if t.complete:
+                if status == 'done' and not problem:
+                    old = rec['save_path']
+                    if (old and old != t.save_path) or h in gone_back:
+                        moved.append((h, t, rec))
+                    elif old != t.save_path:
+                        paths[h] = t.save_path
                 if (not problem and status != 'broken'
                         and tags & problem_tags):
                     tag_cands.append(t)  # решение — по свежим меткам ниже
@@ -1173,10 +1510,45 @@ class Hasher:
             if h in mass:
                 continue
             self._recheck_problem(h, t, 'errored', 'errored')
+        self._check_moved(moved, paths, back, waiting)
+        self.state.set_save_paths(list(paths.items()))
         self._place_report(back, waiting)
         self._last_states = new_states
         if tag_cands:
             self._problem_tag_found(tag_cands, problem_tags)
+
+    def _files_in_place(self, t: Torrent) -> bool:
+        """Папка есть, и все файлы раздачи на месте и нужного размера."""
+        if not place_exists(self.config, t):
+            return False
+        files = self._place_files(t)
+        return files is not None and not files[0]
+
+    def _check_moved(self, moved: list, paths: dict[str, str],
+                     back: dict, waiting: dict) -> None:
+        """Проверенная раздача сменила папку (или вернулась в клиент):
+        все файлы на месте и нужного размера — всё как было (Verified
+        остаётся); нет — ждём файлы, как раздача в ошибке."""
+        if not moved:
+            return
+        bad = 0
+        with Step(self.live, 'Файлы после переноса', len(moved),
+                  'раздач') as step:
+            for h, t, rec in moved:
+                step.advance()
+                folder = place_exists(self.config, t)
+                files = self._place_files(t) if folder else None
+                if folder and files is None:
+                    continue  # список файлов — в следующий проход
+                paths[h] = t.save_path
+                if folder and not files[0]:
+                    self._story(h, 'moved_ok', t, save_path=t.save_path)
+                    continue
+                bad += 1
+                self._place_wait(h, t, rec, back, waiting)
+        log.info('Перенос или возврат в клиент: %d раздач, файлы на месте у '
+                 '%d%s.', len(moved), len(moved) - bad,
+                 f', ждут файлы {bad} (waiting.log)' if bad else '')
 
     def _next_pass_text(self) -> str:
         if self.config.once:
@@ -1290,7 +1662,7 @@ class Hasher:
                 parts.append(f'в {len(with_folder)} раздачах нет '
                              f'{sum(m for m, _n in with_folder)} из '
                              f'{sum(n for _m, n in with_folder)} файлов')
-            log.warning('[%s] %d раздач в ошибке ждут свои файлы (%s). '
+            log.warning('[%s] %d раздач ждут свои файлы (%s). '
                         'Без перепроверки. Файлы — снова %s. Список — '
                         'waiting.log.', self._client_label(cid), len(items),
                         '; '.join(parts), self._next_pass_text())
@@ -2788,6 +3160,7 @@ class Hasher:
                 if success:
                     self._backoff_index = 0
                     self._upload_waiting_network = False
+                    self._api_down_since = 0.0
                 elif kind == 'too_large':
                     continue
                 elif kind == 'fatal':
@@ -2801,6 +3174,9 @@ class Hasher:
                     self._backoff_index = min(
                         self._backoff_index + 1,
                         len(self.config.upload_backoff_seconds) - 1)
+                    now = time.monotonic()
+                    self._api_down_since = self._api_down_since or now
+                    self._api_retry_at = now + delay
                     self._refresh_overall()
                     if self.stop.wait(delay):
                         return
@@ -2825,6 +3201,10 @@ class Hasher:
     def _write_report(self) -> None:
         """waiting.log: проблемные раздачи (этап, причина, с какого
         времени, попытки, что дальше) и раздачи, ждущие файлов."""
+        with Timed(self.live, 'Отчёт waiting.log') as timed:
+            timed.result = f'{format_count(self._write_report_inner())} раздач'
+
+    def _write_report_inner(self) -> int:
         cfg = self.config
         now = time.time()
         problems: list[dict[str, str]] = []
@@ -2877,6 +3257,45 @@ class Hasher:
         details = {h: d for h, d in self._waiting_details.items()
                    if self.state.torrent_status(h) == 'waiting'}
         write_waiting_report(self.state.directory, problems, details)
+        return len(problems) + len(details)
+
+    def _wait_uploads(self) -> None:
+        """Конец прохода: хэши отправляются в Keepers API — полоса по
+        отправленным; если Keepers API не отвечает — сколько ждём и когда
+        повтор (в строке итога)."""
+        self._upload_force = True
+        start = self._c_pending
+        try:
+            with Step(self.live, 'Отправка хэшей в Keepers API', start,
+                      'хэшей') as step:
+                while (self._c_pending > 0 and not self.stop.is_set()
+                       and not self._upload_fatal):
+                    self._refresh_overall()
+                    step.done = max(0, start - self._c_pending)
+                    step.advance(0)
+                    if self.stop.wait(1):
+                        break
+                step.done = max(0, start - self._c_pending)
+        finally:
+            self._upload_force = False
+
+    def _wait_next_pass(self, title: str, span: float) -> None:
+        """Обратный отсчёт до следующего прохода (фоновый поток может
+        разбудить раньше: перепроверка или перекачка закончилась)."""
+        until = time.monotonic() + span
+        at = to_log_tz(time.time() + span).strftime('%H:%M')
+        log.info('%s %s, в %s.', title, format_span(span), at)
+        self.live.set_header('Ожидание следующего прохода')
+        self.live.set_wait(title, until, span, at)
+        try:
+            while time.monotonic() < until and not self.stop.is_set():
+                self.check_stop()
+                self._refresh_overall()
+                if self._pass_wakeup.wait(
+                        min(1, max(0, until - time.monotonic()))):
+                    break
+        finally:
+            self.live.clear_wait()
 
     def run(self) -> int:
         upload_thread = UploadThread(self, self.stop)
@@ -2917,8 +3336,9 @@ class Hasher:
                                          len(alien_reset))
                                 self._reconcile_tags(hashes=set(alien_reset))
 
+                        self._follow_webtlo()
                         self._discover()
-                        self._rename_old_tags()
+                        self._upgrade_client_tags()
                         self._sync_db()
                         self._retry_broken()
 
@@ -2948,16 +3368,7 @@ class Hasher:
 
                         if (not self.config.dry_run and self._c_pending > 0
                                 and not self._upload_fatal):
-                            self._upload_force = True
-                            try:
-                                while (self._c_pending > 0
-                                       and not self.stop.is_set()
-                                       and not self._upload_fatal):
-                                    self._refresh_overall()
-                                    if self.stop.wait(1):
-                                        break
-                            finally:
-                                self._upload_force = False
+                            self._wait_uploads()
 
                         self._promote_healthy()
                         self._write_report()
@@ -2966,19 +3377,14 @@ class Hasher:
                             if self.config.dry_run:
                                 return 0
                             return int(self._c_pending > 0)
-                        log.info('Следующий проход через %.0f мин.',
-                                 self.config.rescan_minutes)
-                        until = time.monotonic() + self.config.rescan_minutes * 60
+                        span = self.config.rescan_minutes * 60
+                        title = 'Следующий проход через'
                     except RequestError as exc:
                         log.warning('Проход отложен: %s', exc)
                         if self.config.once:
                             return 1
-                        until = time.monotonic() + 60
-                    while time.monotonic() < until and not self.stop.is_set():
-                        self.check_stop()
-                        self._refresh_overall()
-                        if self._pass_wakeup.wait(min(1, max(0, until - time.monotonic()))):
-                            break
+                        span, title = 60.0, 'Повтор прохода через'
+                    self._wait_next_pass(title, span)
         except KeyboardInterrupt:
             self.stop.set()
             raise

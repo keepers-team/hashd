@@ -4,21 +4,24 @@
     python hashd.py
 
 Читает settings.ini рядом со скриптом. При первом запуске, если найден
-только config.ini (формат WebTLO), создаётся settings.ini; дальше читается
-только settings.ini. Вся конфигурация — в settings.ini.
+только config.ini (формат WebTLO), создаётся settings.ini. Клиенты
+qBittorrent в settings.ini следуют за config.ini WebTLO (каждый проход,
+если он лежит рядом со скриптом); остальные настройки — только в
+settings.ini.
 
 При первом запуске в терминале открывается мастер настройки; settings.ini
 записывается в конце мастера. Запустить его снова: python hashd.py --setup
 
-При запуске новой версии скрипта settings.ini автоматически дополняется
-недостающими опциями и очищается от устаревших (см. config.upgrade_settings_ini).
-Существующие значения и комментарии не трогаются.
+При каждом запуске settings.ini дополняется недостающими опциями,
+очищается от устаревших, комментарии к опциям обновляются до текущих (см.
+config.upgrade_settings_ini). Значения пользователя не трогаются.
 """
 from __future__ import annotations
 
 import configparser
 import hashlib
 import logging
+import logging.handlers
 import os
 import re
 import shutil
@@ -32,7 +35,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-__version__ = '1.7.2'
+__version__ = '1.7.3'
 
 try:
     from rich.console import Console
@@ -44,7 +47,7 @@ except ImportError:
     raise SystemExit(2)
 
 from config import (
-    Config, upgrade_settings_ini, ClientConfig, DISK_KIND_READERS, enabled,
+    Config, upgrade_settings_ini, ClientConfig, DISK_KIND_READERS,
     ini_value, LogFormatter, quote_ini_value, set_log_timezone, TIME_FORMAT,
     to_log_tz, _UPGRADEABLE,
 )
@@ -141,8 +144,8 @@ def migrate_config_to_settings(config_path: Path, settings_path: Path,
     config.write_settings_ini(settings_path)
     console.print(f'[green]Создан[/] [bold]{settings_path.name}[/] '
                   f'из [bold]{config_path.name}[/].')
-    console.print('[dim]Дальше правьте settings.ini; '
-                  'config.ini больше не читается.[/]\n')
+    console.print('[dim]Клиенты следуют за config.ini WebTLO; остальные '
+                  'настройки — в settings.ini.[/]\n')
 
 
 def _file_handler(path: Path, level: int,
@@ -168,12 +171,22 @@ def _setup_file_logger(name: str, filename: str, state_dir: Path,
     return logger
 
 
-def setup_main_log(state_dir: Path, level: int) -> None:
+def setup_main_log(state_dir: Path, level: int, max_mb: float = 0) -> None:
     """hashd.log: всё, что hashd показывает на экране (проходы, раздачи,
-    перепроверки, перекачки, старт с версией и причина каждой остановки)."""
+    перепроверки, перекачки, старт с версией и причина каждой остановки).
+    max_mb > 0: больше — файл становится hashd.log.1 (прежняя копия
+    удаляется), запись идёт в новый hashd.log."""
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    logging.getLogger('hashd').addHandler(
-        _file_handler(state_dir / MAIN_LOG_FILENAME, level))
+    path = state_dir / MAIN_LOG_FILENAME
+    if max_mb > 0:
+        handler: logging.FileHandler = logging.handlers.RotatingFileHandler(
+            path, maxBytes=int(max_mb * 1024 * 1024), backupCount=1,
+            encoding='utf-8', delay=True)
+        handler.setLevel(level)
+        handler.setFormatter(LogFormatter(with_level=True))
+    else:
+        handler = _file_handler(path, level)
+    logging.getLogger('hashd').addHandler(handler)
 
 
 def setup_errors_log(state_dir: Path) -> logging.Logger:
@@ -331,7 +344,8 @@ def read_webtlo_login(config_path: Path) -> str:
 
 def read_webtlo_skipped(config_path: Path) -> list[tuple[str, str]]:
     """Клиенты WebTLO, которые hashd пропускает: [(имя, причина)].
-    Те же правила, что в Config.from_config_ini."""
+    Те же правила, что в config.webtlo_clients (исключённые в WebTLO
+    hashd проверяет)."""
     parser = _read_webtlo(config_path)
     if parser is None:
         return []
@@ -347,9 +361,7 @@ def read_webtlo_skipped(config_path: Path) -> list[tuple[str, str]]:
         name = (ini_value(parser.get(section, 'comment', fallback=''))
                 or f'Клиент {index}')
         kind = ini_value(parser.get(section, 'client', fallback='utorrent'))
-        if enabled(ini_value(parser.get(section, 'exclude', fallback='0'))):
-            skipped.append((name, 'исключён в WebTLO'))
-        elif kind.lower() != 'qbittorrent':
+        if kind.lower() != 'qbittorrent':
             skipped.append((name, 'не qBittorrent'))
     return skipped
 
@@ -358,9 +370,8 @@ def read_webtlo_folders(config_path: Path) -> dict[int, list[str]]:
     """Папки загрузки по клиентам из config.ini WebTLO.
 
     У каждого раздела форума [N] есть client (значение ключа id клиента)
-    и data-folder. Клиенты в hashd нумеруются по номеру секции
-    torrent-client-N, поэтому id переводится в номер секции.
-    Возвращает {номер секции: [папки]}."""
+    и data-folder. Клиенты в hashd нумеруются так же — по id WebTLO (нет
+    id — номер секции torrent-client-N). Возвращает {номер: [папки]}."""
     parser = _read_webtlo(config_path)
     if parser is None:
         return {}
@@ -368,8 +379,9 @@ def read_webtlo_folders(config_path: Path) -> dict[int, list[str]]:
     for section in parser.sections():
         m = re.fullmatch(r'torrent-client-(\d+)', section)
         if m:
-            cid = ini_value(parser.get(section, 'id', fallback=''))
-            by_id[cid or m.group(1)] = int(m.group(1))
+            cid = ini_value(parser.get(section, 'id', fallback='')).strip()
+            num = int(cid) if cid.isdigit() and int(cid) > 0 else int(m.group(1))
+            by_id[cid or m.group(1)] = num
     folders: dict[int, list[str]] = {}
     for section in parser.sections():
         if not section.isdigit():
@@ -1343,16 +1355,18 @@ def main(argv: list[str] | None = None) -> int:
     # значения по умолчанию. Остальные значения и комментарии сохраняются.
     settings_note = ''
     try:
-        added, removed, changed = upgrade_settings_ini(settings_path)
+        added, removed, changed, comments = upgrade_settings_ini(settings_path)
         parts: list[str] = []
         if added:
-            parts.append(f'добавлено {added} новых')
+            parts.append(f'добавлено новых опций: {added}')
         if removed:
-            parts.append(f'удалено {removed} устаревших')
+            parts.append(f'удалено устаревших: {removed}')
         if changed:
-            parts.append(f'обновлено {changed} значений для v{__version__}')
+            parts.append(f'новые значения по умолчанию: {changed}')
+        if comments:
+            parts.append(f'обновлено комментариев: {comments}')
         if parts:
-            settings_note = f'settings.ini: {", ".join(parts)} опций.'
+            settings_note = f'settings.ini: {"; ".join(parts)}.'
     except (OSError, ValueError) as exc:
         log.warning('settings.ini: не удалось автообновить: %s', exc)
 
@@ -1380,6 +1394,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if config.state_dir is None:
         config.state_dir = settings_path.parent / 'hashd-state'
+    config.settings_path = settings_path
+    config.webtlo_path = config_path
 
     state = None
     try:
@@ -1393,7 +1409,7 @@ def main(argv: list[str] | None = None) -> int:
                 if state.migrated_v172:
                     cleaned = cleanup_logs_v172(config.state_dir)
                 state.set_flag(LOGS_CLEANED_KEY)
-            setup_main_log(config.state_dir, level)
+            setup_main_log(config.state_dir, level, config.log_max_mb)
             errors_log = setup_errors_log(config.state_dir)
             broken_log = setup_broken_log(config.state_dir)
             alien_log = setup_alien_log(config.state_dir)
@@ -1405,8 +1421,13 @@ def main(argv: list[str] | None = None) -> int:
             if settings_note:
                 log.info(settings_note)
             if state.migrated_v172:
-                log.info('База переведена на v%s: учёт проблем, попыток, '
-                         'Verified и перекачек.', __version__)
+                log.info('База переведена на v1.7.2: учёт проблем, попыток, '
+                         'Verified и перекачек.')
+            fixed = state.upgraded_v173.get('checked_ok', 0)
+            if fixed:
+                log.info('База v1.7.3: %d раздач, проверенных по кускам, '
+                         'отмечены как проверенные — получат Verified, когда '
+                         'все их хэши приняты Keepers API.', fixed)
             if cleaned is not None:
                 kept, dropped = cleaned
                 log.info('Логи v1.7.1 почищены: из errors.log убраны '

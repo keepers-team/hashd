@@ -27,6 +27,7 @@ DEFAULTS = dict(
     rescan_minutes=60.0,
     tags_reconcile_minutes=2.0,
     log_level='info',
+    log_max_mb=50.0,
     parse_concurrency=0,
     plan_concurrency=32,
     decoding_encodings='utf-8,cp1251,koi8-r',
@@ -55,8 +56,9 @@ DEFAULTS = dict(
     timezone='local',
 )
 
-# Метки v1.7.1 и раньше (имена по умолчанию). При первом запуске v1.7.2
-# торренты с этими метками получают новые имена (см. Hasher._rename_old_tags).
+# Метки v1.7.1 и раньше (имена по умолчанию). Раздачи с этими метками
+# получают новые имена, старые имена удаляются из списка меток клиента
+# (см. Hasher._upgrade_client_tags).
 OLD_VERIFIED_TAG = 'verified'
 OLD_REDOWNLOADED_TAG = 'redownloaded'
 OLD_REDOWNLOADING_PART = 'redownloading'
@@ -184,7 +186,8 @@ _UPGRADEABLE: dict[str, list[tuple[str, str, list[str]]]] = {
         ('verified_tag_enabled', 'true', [
             '; Ставить метку verified_tag раздачам, которые прошли полную',
             '; проверку hashd, и все их хэши приняты Keepers API.',
-            '; Ставится один раз; снятая вручную не возвращается.',
+            '; Метка держится всегда: снятая вручную или пропавшая при',
+            '; переносе раздачи возвращается при сверке меток.',
         ]),
         ('verified_tag', 'Verified', [
             '; Имя метки для проверенных раздач.',
@@ -207,6 +210,11 @@ _UPGRADEABLE: dict[str, list[tuple[str, str, list[str]]]] = {
         ]),
         ('log_level', 'info', [
             '; debug | info | warning | error',
+        ]),
+        ('log_max_mb', '50', [
+            '; Размер hashd.log, МБ. Больше — файл переименовывается в',
+            '; hashd.log.1 (прежняя копия удаляется) и пишется заново.',
+            '; 0 — без ограничения.',
         ]),
         ('timezone', 'local', [
             '; Часовой пояс времени в логах и на экране.',
@@ -254,75 +262,10 @@ _VALUE_UPGRADES: dict[tuple[str, str], dict[str, str]] = {
 # verified_tag_enabled: в v1.7.2 метка Verified включена у всех.
 _FORCE_TRUE_V172 = {('runtime', 'verified_tag_enabled')}
 
-# Комментарии v1.7.1 к опциям, смысл которых изменился. Блок комментариев
-# над опцией заменяется новым, только если совпадает с прежним дословно.
-_OLD_COMMENTS: dict[tuple[str, str], list[str]] = {
-    ('hash', 'recheck_suspicious'): [
-        '; При проблемах piece-check отправлять торрент в recheck qBittorrent.',
-        '; true  — попросить qBittorrent пересчитать pieces; если 100% —',
-        ';         доверяем и шлём SHA256 в API (без v1 SHA1).',
-        ';         Если < 100% — broken + !broken! + purge результатов.',
-        '; false — при проблемах сразу broken (без recheck).',
-        '; Применяется только к торрентам с progress >= 0.99.',
-    ],
-    ('runtime', 'broken_tag'): [
-        '; Метка qBittorrent для торрентов с битыми файлами.',
-    ],
-    ('runtime', 'broken_recheck_hours'): [
-        '; Через сколько часов перепроверять broken торренты.',
-    ],
-    ('runtime', 'redownload_broken'): [
-        '; Перекачивать broken-торрент после recheck qBittorrent.',
-        '; false — после recheck FAIL торрент остаётся остановленным',
-        ';         (плюс метка broken_tag).',
-        '; true  — после recheck FAIL qBittorrent возобновляет загрузку',
-        ';         (перекачивает битые куски). Перекачка запускается',
-        ';         один раз на торрент; повторно не триггерится.',
-        '; После завершения перекачки (progress=100%) торрент',
-        '; автоматически возвращается в plan → piece-check.',
-    ],
-    ('runtime', 'verified_tag_enabled'): [
-        '; Ставить метку verified_tag торрентам, которые прошли',
-        '; piece-check и полностью отправлены в API (все SHA256',
-        '; accepted=1).',
-    ],
-    ('runtime', 'verified_tag'): [
-        '; Имя метки для verified. Используется только при',
-        '; verified_tag_enabled = true.',
-    ],
-    ('runtime', 'redownloaded_tag_enabled'): [
-        '; Ставить метку redownloaded_tag (вместе с broken_tag), когда',
-        '; перекачка дошла до 100%: раздача ждёт полной проверки hashd',
-        '; и приёма хэшей Keepers API. Потом метки снимаются, ставится',
-        '; verified_tag. Нужно redownload_broken = true.',
-    ],
-    ('runtime', 'redownloaded_tag'): [
-        '; Имя метки для перекачанных раздач, ждущих проверки.',
-        '; Используется только при redownloaded_tag_enabled = true.',
-    ],
-    ('runtime', 'redownloading_tag_enabled'): [
-        '; Ставить комбинированную метку (broken_tag + redownloading_tag)',
-        '; торрентам, которые прямо сейчас перекачиваются после recheck FAIL.',
-        '; Требует redownload_broken = true. Снимается',
-        '; автоматически после завершения перекачки (progress=100%).',
-    ],
-    ('runtime', 'redownloading_tag'): [
-        '; Вторая часть комбинированной метки (например, "!broken! + redownloading").',
-        '; Используется только при redownloading_tag_enabled = true.',
-    ],
-    ('backup', 'interval_minutes'): [
-        '; Интервал бэкапа state.sqlite, минуты. 0 — отключить.',
-    ],
-}
-
-
 def _upgrade_values_v172(lines: list[str], section_re, key_re) -> int:
-    """Переход на v1.7.2: новые имена меток и значения по умолчанию,
-    новые комментарии. Возвращает число изменённых опций."""
-    new_comments = {(sec, k): c for sec, entries in _UPGRADEABLE.items()
-                    for k, _d, c in entries}
+    """Переход на v1.7.2: новые имена меток и значения по умолчанию.
+    Возвращает число изменённых опций."""
     changed = 0
-    replace_blocks: list[tuple[int, int, list[str]]] = []
     cur: str | None = None
     value_re = re.compile(r'^(\s*[A-Za-z_][A-Za-z0-9_]*\s*=\s*)(.*?)\s*$')
     for i, line in enumerate(lines):
@@ -345,14 +288,48 @@ def _upgrade_values_v172(lines: list[str], section_re, key_re) -> int:
             if new is not None and new != old:
                 lines[i] = vm.group(1) + quote_ini_value(new)
                 changed += 1
-        old_block = _OLD_COMMENTS.get(key)
-        if old_block:
-            start = _find_comment_block_start(lines, i)
-            if [ln.rstrip() for ln in lines[start:i]] == old_block:
-                replace_blocks.append((start, i, new_comments[key]))
-    for start, end, block in sorted(replace_blocks, reverse=True):
-        lines[start:end] = block
     return changed
+
+
+# Шапка settings.ini: прежние тексты второй строки → текущий.
+SETTINGS_HEADER = ('; Настройки hashd. Клиенты ([client-N]) следуют за '
+                   'config.ini WebTLO,')
+SETTINGS_HEADER_2 = ('; если он лежит рядом; остальное — ваши значения, '
+                     'hashd их не меняет.')
+_OLD_HEADERS = ('; Настройки hashd. Редактируйте только этот файл; '
+                'config.ini не перечитывается.',)
+
+
+def _refresh_comments(lines: list[str], section_re, key_re) -> int:
+    """Комментарии над опциями hashd — всегда текущие: блок комментариев
+    над известной опцией заменяется, если отличается. Значения не
+    трогаются. Возвращает число обновлённых блоков."""
+    current = {(sec, k.lower()): c for sec, entries in _UPGRADEABLE.items()
+               for k, _d, c in entries}
+    blocks: list[tuple[int, int, list[str]]] = []
+    cur: str | None = None
+    for i, line in enumerate(lines):
+        m = section_re.match(line)
+        if m:
+            cur = m.group(1)
+            continue
+        km = key_re.match(line)
+        if not km or cur is None:
+            continue
+        want = current.get((cur, km.group(1).lower()))
+        if want is None:
+            continue
+        start = _find_comment_block_start(lines, i)
+        if [ln.rstrip() for ln in lines[start:i]] != want:
+            blocks.append((start, i, list(want)))
+    for start, end, block in sorted(blocks, reverse=True):
+        lines[start:end] = block
+    for i, line in enumerate(lines[:4]):
+        if line.rstrip() in _OLD_HEADERS:
+            lines[i:i + 1] = [SETTINGS_HEADER, SETTINGS_HEADER_2]
+            blocks.append((i, i, []))
+            break
+    return len(blocks)
 
 
 def _find_comment_block_start(lines: list[str], key_idx: int) -> int:
@@ -368,12 +345,14 @@ def _find_comment_block_start(lines: list[str], key_idx: int) -> int:
     return 0
 
 
-def upgrade_settings_ini(path: Path) -> tuple[int, int, int]:
-    """Дополнить settings.ini недостающими опциями, удалить устаревшие.
+def upgrade_settings_ini(path: Path) -> tuple[int, int, int, int]:
+    """Каждый запуск: дополнить settings.ini недостающими опциями, удалить
+    устаревшие, обновить комментарии (значения пользователя остаются).
     При переходе на v1.7.2 — новые значения по умолчанию (см.
-    _upgrade_values_v172). Возвращает (добавлено, удалено, изменено)."""
+    _upgrade_values_v172). Возвращает (добавлено, удалено, изменено
+    значений, обновлено комментариев)."""
     if not path.exists():
-        return 0, 0, 0
+        return 0, 0, 0, 0
     text = path.read_text(encoding='utf-8')
     lines = text.split('\n')
     section_re = re.compile(r'^\s*\[([^\]\s]+)\]\s*(?:[;#].*)?$')
@@ -451,22 +430,27 @@ def upgrade_settings_ini(path: Path) -> tuple[int, int, int]:
                 block.append(f'{key} = {default}')
             added += len(missing)
             insertions.append((section_end[section], block))
-    if added == 0 and removed_count == 0 and changed_count == 0:
-        return 0, 0, 0
     insertions.sort(key=lambda x: -x[0])
     for idx, block in insertions:
         lines[idx:idx] = block
     if appended:
         lines.extend(appended)
+    comments = _refresh_comments(lines, section_re, key_re)
+    if not (added or removed_count or changed_count or comments):
+        return 0, 0, 0, 0
+    _write_settings_text(path, '\n'.join(lines))
+    return added, removed_count, changed_count, comments
+
+
+def _write_settings_text(path: Path, text: str) -> None:
     tmp = path.with_suffix(path.suffix + '.tmp')
-    tmp.write_text('\n'.join(lines), encoding='utf-8')
+    tmp.write_text(text, encoding='utf-8')
     os.replace(tmp, path)
     try:
         if os.name != 'nt':
             os.chmod(path, 0o600)
     except OSError:
         pass
-    return added, removed_count, changed_count
 
 
 # Тип диска в [disks] → потоков чтения на этом диске.
@@ -653,6 +637,199 @@ class ClientConfig:
         return f'{self.comment} (WebTLO {self.id}, {self.address})'
 
 
+def webtlo_clients(parser: configparser.ConfigParser,
+                   warn: bool = False) -> list[ClientConfig]:
+    """Клиенты qBittorrent из config.ini WebTLO так, как их видит WebTLO:
+    секции torrent-client-1 … torrent-client-<[other] qt> (секции дальше
+    qt WebTLO оставляет от удалённых клиентов). Номер клиента — ключ id
+    секции (WebTLO нумерует секции заново при удалении клиента, id
+    остаётся); нет id — номер секции. Исключённые в WebTLO (exclude) тоже:
+    hashd проверяет и их раздачи."""
+    def get(section: str, key: str, default: str = '') -> str:
+        return ini_value(parser.get(section, key, fallback=default))
+
+    try:
+        qt = int(get('other', 'qt', '0') or 0)
+    except ValueError:
+        raise ValueError('config.ini: [other] qt должен быть целым.') from None
+    clients: list[ClientConfig] = []
+    for index in range(1, qt + 1):
+        section = f'torrent-client-{index}'
+        if not parser.has_section(section):
+            continue
+        kind = get(section, 'client', 'utorrent').lower()
+        if kind != 'qbittorrent':
+            if warn:
+                log.warning('Пропуск клиента %s (секция %s): поддерживается '
+                            'только qBittorrent.', kind, section)
+            continue
+        raw_id = get(section, 'id').strip()
+        cid = int(raw_id) if raw_id.isdigit() and int(raw_id) > 0 else index
+        hostname = get(section, 'hostname').strip()
+        if not hostname or any(ch in hostname for ch in '/@?#'):
+            raise ValueError(f'{section}: hostname должен быть именем или IP.')
+        if ':' in hostname and not hostname.startswith('['):
+            hostname = '[' + hostname + ']'
+        secure = enabled(get(section, 'ssl', '0'))
+        try:
+            port = int(get(section, 'port', '0') or 0) or (443 if secure else 80)
+        except ValueError:
+            raise ValueError(f'{section}: port должен быть целым.') from None
+        if not 1 <= port <= 65535:
+            raise ValueError(f'{section}: неверный порт.')
+        try:
+            timeout = float(get(section, 'request_timeout', '40'))
+        except ValueError:
+            timeout = 40.0
+        if any(c.id == cid for c in clients):
+            raise ValueError(f'{section}: id {cid} уже есть у другого клиента.')
+        clients.append(ClientConfig(
+            id=cid,
+            base_url=f'{"https" if secure else "http"}://{hostname}:{port}/',
+            username=get(section, 'login'), password=get(section, 'password'),
+            timeout=max(1.0, min(60.0, timeout)),
+            comment=sanitize_comment(get(section, 'comment') or f'Клиент {cid}'),
+        ))
+    clients.sort(key=lambda c: c.id)
+    return clients
+
+
+def read_webtlo_clients(path: Path) -> list[ClientConfig]:
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    with path.open(encoding='utf-8-sig') as source:
+        parser.read_file(source)
+    return webtlo_clients(parser)
+
+
+# Клиент, которого больше нет в WebTLO, но чей номер теперь у другого
+# клиента: его раздачи в базе получают номер вне номеров WebTLO.
+GONE_CLIENT_BASE = 1_000_000
+
+
+@dataclass
+class ClientChanges:
+    """Что изменилось в клиентах WebTLO по сравнению с hashd."""
+    clients: list[ClientConfig]
+    remap: dict[int, int] = field(default_factory=dict)
+    added: list[ClientConfig] = field(default_factory=list)
+    removed: list[ClientConfig] = field(default_factory=list)
+    changed: list[tuple[ClientConfig, list[str]]] = field(default_factory=list)
+
+    @property
+    def any(self) -> bool:
+        return bool(self.remap or self.added or self.removed or self.changed)
+
+
+def compare_clients(old: list[ClientConfig], fresh: list[ClientConfig],
+                    address_first: bool = False) -> ClientChanges:
+    """Клиент hashd ↔ клиент WebTLO: по id, потом по адресу host:port
+    (address_first — наоборот: переход с номеров секций на id). Совпавшие
+    с другим номером → remap; изменённые адрес / логин / пароль / имя /
+    таймаут → changed; новые → added; ушедшие → removed."""
+    matched: dict[int, ClientConfig] = {}
+    used: set[int] = set()
+
+    def by_id() -> None:
+        ids = {c.id: c for c in fresh}
+        for o in old:
+            f = ids.get(o.id)
+            if o.id not in matched and f is not None and f.id not in used:
+                matched[o.id] = f
+                used.add(f.id)
+
+    def by_address() -> None:
+        for o in old:
+            if o.id in matched:
+                continue
+            same = [f for f in fresh
+                    if f.id not in used and f.address == o.address]
+            if len(same) == 1:
+                matched[o.id] = same[0]
+                used.add(same[0].id)
+
+    for step in ((by_address, by_id) if address_first else (by_id, by_address)):
+        step()
+    result = ClientChanges(clients=list(fresh))
+    fresh_ids = {f.id for f in fresh}
+    for o in old:
+        f = matched.get(o.id)
+        if f is None:
+            result.removed.append(o)
+            if o.id in fresh_ids:
+                result.remap[o.id] = GONE_CLIENT_BASE + o.id
+            continue
+        if f.id != o.id:
+            result.remap[o.id] = f.id
+        what = [name for name, a, b in (
+            ('адрес', o.base_url, f.base_url),
+            ('логин', o.username, f.username),
+            ('пароль', o.password, f.password),
+            ('имя', o.comment, f.comment),
+            ('таймаут', o.timeout, f.timeout)) if a != b]
+        if what:
+            result.changed.append((f, what))
+    result.added = [f for f in fresh if f.id not in used]
+    return result
+
+
+def client_section_lines(client: ClientConfig) -> list[str]:
+    parsed = urllib.parse.urlsplit(client.base_url)
+    ssl = parsed.scheme == 'https'
+    port = parsed.port or (443 if ssl else 80)
+    return [f'[client-{client.id}]',
+            'comment = ' + quote_ini_value(client.comment),
+            'host = ' + quote_ini_value(parsed.hostname or ''),
+            f'port = {port}',
+            f'ssl = {"true" if ssl else "false"}',
+            'login = ' + quote_ini_value(client.username),
+            'password = ' + quote_ini_value(client.password),
+            f'request_timeout = {client.timeout:g}']
+
+
+def write_settings_clients(path: Path, clients: list[ClientConfig],
+                           remap: dict[int, int]) -> None:
+    """settings.ini: секции [client-N] — заново по списку clients (на
+    месте прежних), client_id в [path-map-N] и [root-N] — по remap.
+    Остальное (значения, комментарии) не трогается."""
+    lines = path.read_text(encoding='utf-8-sig').split('\n')
+    header_re = re.compile(r'^\s*\[([^\]\s]+)\]\s*(?:[;#].*)?$')
+    cid_re = re.compile(r'^(\s*client_id\s*=\s*)(\d+)(\s*)$')
+    heads = [i for i, ln in enumerate(lines) if header_re.match(ln)]
+    out: list[str] = lines[:heads[0]] if heads else list(lines)
+    insert_at: int | None = None
+    hash_at: int | None = None
+    for n, start in enumerate(heads):
+        end = heads[n + 1] if n + 1 < len(heads) else len(lines)
+        name = header_re.match(lines[start]).group(1)
+        block = lines[start:end]
+        if re.fullmatch(r'client-\d+', name):
+            # Комментарии в конце блока — уже к следующей секции.
+            tail = len(block)
+            while tail > 1 and (not block[tail - 1].strip()
+                                or block[tail - 1].lstrip()[:1] in (';', '#')):
+                tail -= 1
+            if insert_at is None:
+                insert_at = len(out)
+            out.extend(block[tail:])
+            continue
+        if re.fullmatch(r'(?:path-map|root)-\d+', name) and remap:
+            for j, ln in enumerate(block):
+                m = cid_re.match(ln)
+                if m and int(m.group(2)) in remap:
+                    block[j] = f'{m.group(1)}{remap[int(m.group(2))]}{m.group(3)}'
+        if name == 'hash' and hash_at is None:
+            hash_at = len(out)
+        out.extend(block)
+    new_block: list[str] = []
+    for client in sorted(clients, key=lambda c: c.id):
+        new_block.extend(client_section_lines(client))
+        new_block.append('')
+    if insert_at is None:
+        insert_at = hash_at if hash_at is not None else len(out)
+    out[insert_at:insert_at] = new_block
+    _write_settings_text(path, '\n'.join(out))
+
+
 @dataclass
 class ProxyConfig:
     enabled: bool = False
@@ -715,6 +892,7 @@ class Config:
     client_requests_per_second: float = DEFAULTS['client_requests_per_second']
     client_retry_backoff: tuple[float, ...] = (1.0, 3.0, 10.0)
     log_level: str = DEFAULTS['log_level']
+    log_max_mb: float = DEFAULTS['log_max_mb']
     upload_batch_torrents: int = DEFAULTS['upload_batch_torrents']
     upload_batch_files: int = DEFAULTS['upload_batch_files']
     upload_max_payload_kb: int = DEFAULTS['upload_max_payload_kb']
@@ -740,6 +918,10 @@ class Config:
     once: bool = False
     dry_run: bool = False
     state_dir: Path | None = None
+    # Не из файла: где лежат settings.ini и config.ini WebTLO (клиенты
+    # hashd следуют за WebTLO; None — сравнивать не с чем).
+    settings_path: Path | None = None
+    webtlo_path: Path | None = None
 
     @classmethod
     def from_config_ini(cls, path: Path) -> Config:
@@ -768,44 +950,7 @@ class Config:
         if user_id <= 0 or not api_key:
             raise ValueError('config.ini: нужны user_id и api_key.')
 
-        clients: list[ClientConfig] = []
-        qt_raw = get('other', 'qt', '0')
-        try:
-            qt = int(qt_raw or 0)
-        except ValueError:
-            raise ValueError('config.ini: [other] qt должен быть целым.') from None
-        for index in range(1, qt + 1):
-            section = f'torrent-client-{index}'
-            if not parser.has_section(section) or enabled(get(section, 'exclude', '0')):
-                continue
-            kind = get(section, 'client', 'utorrent').lower()
-            if kind != 'qbittorrent':
-                log.warning('Пропуск клиента %s (секция %s): поддерживается только qBittorrent.',
-                            kind, section)
-                continue
-            hostname = get(section, 'hostname').strip()
-            if not hostname or any(c in hostname for c in '/@?#'):
-                raise ValueError(f'{section}: hostname должен быть именем или IP.')
-            if ':' in hostname and not hostname.startswith('['):
-                hostname = '[' + hostname + ']'
-            secure = enabled(get(section, 'ssl', '0'))
-            try:
-                port = int(get(section, 'port', '0') or 0) or (443 if secure else 80)
-            except ValueError:
-                raise ValueError(f'{section}: port должен быть целым.') from None
-            if not 1 <= port <= 65535:
-                raise ValueError(f'{section}: неверный порт.')
-            try:
-                timeout = float(get(section, 'request_timeout', '40'))
-            except ValueError:
-                timeout = 40.0
-            clients.append(ClientConfig(
-                id=index,
-                base_url=f'{"https" if secure else "http"}://{hostname}:{port}/',
-                username=get(section, 'login'), password=get(section, 'password'),
-                timeout=max(1.0, min(60.0, timeout)),
-                comment=sanitize_comment(get(section, 'comment') or f'Клиент {index}'),
-            ))
+        clients = webtlo_clients(parser, warn=True)
         if not clients:
             raise ValueError('В config.ini нет клиентов qBittorrent.')
 
@@ -1007,6 +1152,8 @@ class Config:
             client_retry_backoff=get_list_float('runtime', 'client_retry_backoff',
                                                 (1.0, 3.0, 10.0)),
             log_level=get('runtime', 'log_level', DEFAULTS['log_level']).lower(),
+            log_max_mb=max(0.0, get_float('runtime', 'log_max_mb',
+                                          DEFAULTS['log_max_mb'])),
             upload_batch_torrents=get_int('upload', 'batch_torrents',
                                           DEFAULTS['upload_batch_torrents']),
             upload_batch_files=get_int('upload', 'batch_files',
@@ -1148,7 +1295,8 @@ class Config:
 
         # --- Шапка ---
         add('; ============================================================================')
-        add('; Настройки hashd. Редактируйте только этот файл; config.ini не перечитывается.')
+        add(SETTINGS_HEADER)
+        add(SETTINGS_HEADER_2)
         add('; Пароли хранятся в открытом виде — ограничьте права на файл.')
         add('; ============================================================================')
         add('')
@@ -1179,18 +1327,7 @@ class Config:
 
         # --- [client-N] ---
         for client in self.clients:
-            parsed = urllib.parse.urlsplit(client.base_url)
-            ssl = parsed.scheme == 'https'
-            host = parsed.hostname or ''
-            port = parsed.port or (443 if ssl else 80)
-            add(f'[client-{client.id}]')
-            add('comment = ' + quote_ini_value(client.comment))
-            add('host = ' + quote_ini_value(host))
-            add(f'port = {port}')
-            add(f'ssl = {"true" if ssl else "false"}')
-            add('login = ' + quote_ini_value(client.username))
-            add('password = ' + quote_ini_value(client.password))
-            add(f'request_timeout = {client.timeout:g}')
+            lines.extend(client_section_lines(client))
             add('')
 
         # --- [hash], [upload], [runtime], [backup] ---
@@ -1225,12 +1362,4 @@ class Config:
         add('; client_id = 1')
         add('; local = D:\\qBittorrent\\downloads')
 
-        text = '\n'.join(lines) + '\n'
-        tmp = path.with_suffix(path.suffix + '.tmp')
-        tmp.write_text(text, encoding='utf-8')
-        os.replace(tmp, path)
-        try:
-            if os.name != 'nt':
-                os.chmod(path, 0o600)
-        except OSError:
-            pass
+        _write_settings_text(path, '\n'.join(lines) + '\n')
