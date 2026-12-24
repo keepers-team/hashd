@@ -62,6 +62,7 @@ class BackupThread(threading.Thread):
         self.state_dir = state_dir
         self.errors_log = errors_log
         self.stop = stop
+        self.busy = False     # копия делается прямо сейчас
 
     def run(self) -> None:
         if self.config.backup_interval_minutes <= 0:
@@ -91,10 +92,13 @@ class BackupThread(threading.Thread):
             if self.stop.wait(wait_for):
                 return
             next_at = time.monotonic() + interval
+            self.busy = True
             try:
                 self._maybe_backup(backup_file)
             except Exception as exc:
                 self.errors_log.error('Резервная копия базы не сделана: %s', exc)
+            finally:
+                self.busy = False
 
     def _maybe_backup(self, backup_file: Path) -> None:
         sig_file = backup_file.with_name(backup_file.name + '.fingerprint')

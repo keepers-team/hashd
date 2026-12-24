@@ -15,7 +15,7 @@ import urllib.parse
 
 # Версия hashd — одна на всё: экран, hashd.log, --version и User-Agent
 # запросов в Keepers API и qB WebAPI.
-__version__ = '1.7.4'
+__version__ = '1.7.5'
 
 # Самый старый Python, на котором hashd работает (zoneinfo и
 # ThreadPoolExecutor.shutdown(cancel_futures=...) появились в 3.9).
@@ -69,6 +69,7 @@ DEFAULTS = dict(
     redownloading_tag_enabled=True,
     redownloading_tag='Recheck + Redownload',
     timezone='local',
+    auto_update=True,
 )
 
 
@@ -275,6 +276,12 @@ _UPGRADEABLE: dict[str, list[tuple[str, str, list[str]]]] = {
             '; Смещение — Например +03:00, -05:30 или UTC.',
             '; Имя пояса — Например Europe/Moscow (На Windows нужен пакет tzdata:',
             '; python -m pip install tzdata).',
+        ]),
+        ('auto_update', 'true', [
+            '; Обновлять hashd самому. Проверка — При запуске и раз в сутки после',
+            '; прохода. Новая версия скачивается с GitHub, проверяется и',
+            '; запускается вместо прежней.',
+            '; false — Только сообщать о новой версии.',
         ]),
         ('once', 'false', [
             '; true — Сделать один проход и выйти (Для запуска по расписанию).',
@@ -1053,6 +1060,7 @@ class Config:
     redownloading_tag_enabled: bool = DEFAULTS['redownloading_tag_enabled']
     redownloading_tag: str = DEFAULTS['redownloading_tag']
     backup_dir: Path | None = None
+    auto_update: bool = DEFAULTS['auto_update']
     once: bool = False
     dry_run: bool = False
     state_dir: Path | None = None
@@ -1339,6 +1347,8 @@ class Config:
             redownloading_tag=get('runtime', 'redownloading_tag',
                                   DEFAULTS['redownloading_tag']),
             backup_dir=backup_dir,
+            auto_update=get_bool('runtime', 'auto_update',
+                                 DEFAULTS['auto_update']),
             once=enabled(get('runtime', 'once', 'false')),
             dry_run=enabled(get('runtime', 'dry_run', 'false')),
             state_dir=state_dir,

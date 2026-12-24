@@ -343,6 +343,25 @@ def socks_handlers(proxy: dict[str, Any]) -> list[urllib.request.BaseHandler]:
     return [urllib.request.ProxyHandler({}), HTTPHandler(), HTTPSHandler()]
 
 
+def proxy_handlers(proxy: dict[str, Any] | None
+                   ) -> list[urllib.request.BaseHandler]:
+    """Handler'ы для [proxy] из settings.ini (None — без прокси). Прокси из
+    настроек системы не используется."""
+    if not proxy:
+        return [urllib.request.ProxyHandler({})]
+    if proxy['kind'] != 'HTTP':
+        return socks_handlers(proxy)
+    auth = ''
+    if proxy['username']:
+        auth = (urllib.parse.quote(proxy['username'], safe='') + ':'
+                + urllib.parse.quote(proxy['password'], safe='') + '@')
+    hostname = proxy['host']
+    if ':' in hostname and not hostname.startswith('['):
+        hostname = '[' + hostname + ']'
+    url = f'http://{auth}{hostname}:{proxy["port"]}'
+    return [urllib.request.ProxyHandler({'http': url, 'https': url})]
+
+
 class Http:
     """HTTP-клиент для Keepers API (urllib, с прокси). Каждый запрос — одна
     попытка: когда повторять, решает вызывающий (отправка хэшей ждёт
@@ -356,41 +375,36 @@ class Http:
             token = base64.b64encode(f'{username}:{password}'.encode()).decode('ascii')
             self.headers['Authorization'] = 'Basic ' + token
         self.cookies = http.cookiejar.CookieJar()
-        handlers: list[Any] = [urllib.request.ProxyHandler({})]
+        handlers = proxy_handlers(proxy)
         if proxy:
-            kind = proxy['kind']
-            if kind == 'HTTP':
-                auth = ''
-                if proxy['username']:
-                    auth = (urllib.parse.quote(proxy['username'], safe='') + ':'
-                            + urllib.parse.quote(proxy['password'], safe='') + '@')
-                hostname = proxy['host']
-                if ':' in hostname and not hostname.startswith('['):
-                    hostname = '[' + hostname + ']'
-                url = f'http://{auth}{hostname}:{proxy["port"]}'
-                handlers = [urllib.request.ProxyHandler({'http': url, 'https': url})]
-                log.info('HTTP-прокси %s:%d · DNS: На этом компьютере '
-                         '(HTTP-прокси по-другому не умеет).',
-                         proxy['host'], proxy['port'])
-            else:
-                handlers = socks_handlers(proxy)
-                remote_opt = bool(proxy.get('remote_dns', True))
-                if kind in ('SOCKS4A', 'SOCKS5H'):
-                    dns_desc = 'Через прокси-сервер (SOCKS4A и SOCKS5H всегда так)'
-                    if not remote_opt:
-                        log.warning('[proxy] remote_dns = false не действует '
-                                    'для %s: Этот тип всегда узнаёт адреса '
-                                    'через прокси-сервер.', kind)
-                elif kind == 'SOCKS4':
-                    dns_desc = 'На этом компьютере (SOCKS4 по-другому не умеет)'
-                else:
-                    dns_desc = ('Через прокси-сервер' if remote_opt
-                                else 'На этом компьютере')
-                log.info('%s-прокси %s:%d · DNS: %s.',
-                         kind, proxy['host'], proxy['port'], dns_desc)
+            self._log_proxy(proxy)
         self.opener = urllib.request.build_opener(
             *handlers, NoRedirect(), urllib.request.HTTPCookieProcessor(self.cookies),
         )
+
+    @staticmethod
+    def _log_proxy(proxy: dict[str, Any]) -> None:
+        """Строка в лог: какой прокси и где узнаются адреса."""
+        kind = proxy['kind']
+        if kind == 'HTTP':
+            log.info('HTTP-прокси %s:%d · DNS: На этом компьютере '
+                     '(HTTP-прокси по-другому не умеет).',
+                     proxy['host'], proxy['port'])
+            return
+        remote_opt = bool(proxy.get('remote_dns', True))
+        if kind in ('SOCKS4A', 'SOCKS5H'):
+            dns_desc = 'Через прокси-сервер (SOCKS4A и SOCKS5H всегда так)'
+            if not remote_opt:
+                log.warning('[proxy] remote_dns = false не действует '
+                            'для %s: Этот тип всегда узнаёт адреса '
+                            'через прокси-сервер.', kind)
+        elif kind == 'SOCKS4':
+            dns_desc = 'На этом компьютере (SOCKS4 по-другому не умеет)'
+        else:
+            dns_desc = ('Через прокси-сервер' if remote_opt
+                        else 'На этом компьютере')
+        log.info('%s-прокси %s:%d · DNS: %s.',
+                 kind, proxy['host'], proxy['port'], dns_desc)
 
     def request(self, method: str, path: str = '', *, data: Any = None,
                 form: dict[str, Any] | None = None, query: dict[str, Any] | None = None,

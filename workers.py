@@ -527,11 +527,17 @@ class TorrentFeeder(threading.Thread):
         except Exception as exc:
             log.exception('[%s] Сбой подачи раздач на чтение: %s', self.device, exc)
         finally:
+            # «Раздач больше нет» — каждому потоку чтения. Очередь может быть
+            # полной, пока потоки дочитывают большие раздачи: ждём место
+            # сколько нужно. Поток без этого сигнала ждал бы новую раздачу
+            # вечно, и проход не закончился бы.
             for _ in range(self.num_workers):
-                try:
-                    self.tasks.put(None, timeout=5)
-                except queue.Full:
-                    break
+                while not self.stop.is_set():
+                    try:
+                        self.tasks.put(None, timeout=1)
+                        break
+                    except queue.Full:
+                        continue
 
 
 # --- Pool ---------------------------------------------------------------

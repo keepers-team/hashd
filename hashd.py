@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import configparser
+import gc
 import hashlib
 import logging
 import logging.handlers
@@ -42,6 +43,7 @@ from display import format_span
 from engine import Hasher, lower_priority, _short_error_msg
 from matcher import map_save_path
 from state import ProcessLock, State
+from update import restart_hashd, update_hashd, UpdateRestart
 from workers import device_of
 
 
@@ -70,6 +72,10 @@ Recheck + Redownload, Redownloaded, !broken!.
   запуске в окне терминала открывается мастер настройки: Он создаёт
   settings.ini. Клиентов hashd каждый проход берёт из config.ini WebTLO,
   остальные настройки — В settings.ini.
+
+Обновления:
+  При запуске и раз в сутки после прохода hashd смотрит, есть ли новая
+  версия, и сам переходит на неё (settings.ini, auto_update).
 
 Параметры:
   --setup         Открыть мастер настройки и изменить settings.ini
@@ -1484,6 +1490,8 @@ def main(argv: list[str] | None = None) -> int:
                      config.state_dir)
             for note in settings_notes:
                 log.info(note)
+            # До базы: разовое обновление базы сделает уже новая версия.
+            update_hashd(config, config.state_dir)
             state = open_state(config.state_dir, identity, console)
             if not state.flag(SETTINGS_V172_KEY):
                 state.set_flag(SETTINGS_V172_KEY)
@@ -1530,6 +1538,8 @@ def main(argv: list[str] | None = None) -> int:
         elif code not in (0, 130):
             wait_if_tty(console)
         return code
+    except UpdateRestart:
+        pass  # перезапуск — ниже, когда база закрыта
     except KeyboardInterrupt:
         log.info('Остановка: Ctrl+C или сигнал остановки. Хэши прочитанных '
                  'раздач сохранены в базе, неотправленные будут отправлены '
@@ -1554,6 +1564,10 @@ def main(argv: list[str] | None = None) -> int:
             # они держали state.sqlite открытым, ломая переименование/
             # удаление state_dir и следующий запуск.
             state.close()
+    # Этот процесс ещё долго может ждать обновлённый: память не держим.
+    state = hasher = None
+    gc.collect()
+    return restart_hashd()
 
 
 if __name__ == '__main__':

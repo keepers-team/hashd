@@ -42,6 +42,7 @@ from matcher import (
     check_disk_file, mapped_save_path, place_exists,
 )
 from state import State
+from update import UPDATE_CHECK_SECONDS, update_hashd, UpdateRestart
 from workers import (
     FileResult, TorrentResult, TorrentPool,
     device_of,
@@ -294,6 +295,8 @@ class Hasher:
         self._pass_hashes = 0
         self._pass_sent = 0
         self._last_refresh_ts = 0.0
+        # Обновления только что проверены при запуске (hashd.main).
+        self._update_checked = time.monotonic()
         self._cached_queue_files = 0
         self._cached_broken = 0
         self._cached_redl = 0
@@ -3431,6 +3434,22 @@ class Hasher:
         finally:
             self.live.clear_wait()
 
+    def _check_update(self, backup_thread: BackupThread) -> None:
+        """После прохода, раз в сутки: есть ли новая версия hashd. Пока
+        отправленная перепроверка не закончилась — не сейчас: перезапуск
+        забыл бы её и отправил снова. Во время резервной копии — тоже."""
+        if time.monotonic() - self._update_checked < UPDATE_CHECK_SECONDS:
+            return
+        if self._immediate_pending() or backup_thread.busy:
+            return
+        self._update_checked = time.monotonic()
+        self.live.set_header('Проверка обновлений hashd…',
+                             since=time.monotonic())
+        try:
+            update_hashd(self.config, self.state.directory)
+        finally:
+            self.live.stop_header_clock()
+
     def run(self) -> int:
         upload_thread = UploadThread(self, self.stop)
         upload_thread.start()
@@ -3523,6 +3542,7 @@ class Hasher:
                             if self.config.dry_run:
                                 return 0
                             return int(self._c_pending > 0)
+                        self._check_update(backup_thread)
                         span = self.config.rescan_minutes * 60
                         title = 'Следующий проход через'
                     except RequestError as exc:
@@ -3536,6 +3556,14 @@ class Hasher:
                     self._wait_next_pass(title, span)
         except KeyboardInterrupt:
             self.stop.set()
+            raise
+        except UpdateRestart:
+            # Этот процесс не заканчивается, а запускает новый: фоновые
+            # потоки должны остановиться полностью.
+            self.stop.set()
+            for thread in (upload_thread, backup_thread, tag_thread):
+                while thread.is_alive():
+                    thread.join(timeout=1)
             raise
         finally:
             self.stop.set()
