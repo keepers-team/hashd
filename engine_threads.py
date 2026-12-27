@@ -219,6 +219,8 @@ class TagReconcileThread(threading.Thread):
          приняты Keepers API после полной проверки (до 1000 за раз;
          больше — ставит основной проход, с полосой на экране).
       4. `_reconcile_tags` для раздач в перепроверке и в перекачке.
+      5. Числа на экране — посчитать снова (`_counts_changed`).
+    Все они читают только короткий список (State._ATTENTION).
     """
     def __init__(self, hasher: 'Hasher', stop: threading.Event):
         super().__init__(daemon=True, name='tags')
@@ -265,3 +267,5 @@ class TagReconcileThread(threading.Thread):
             except Exception as exc:
                 log.exception('Сбой фоновой проверки перепроверок, перекачек и '
                               'меток: %s', exc)
+            # 5. И после сбоя: часть уже могла измениться.
+            self.hasher._counts_changed.set()

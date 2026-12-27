@@ -134,6 +134,10 @@ class State:
             CREATE INDEX IF NOT EXISTS torrents_redownload
                 ON torrents(status, redownload_at);
 
+            CREATE TABLE IF NOT EXISTS names (
+                info_hash TEXT PRIMARY KEY,
+                name TEXT NOT NULL) WITHOUT ROWID;
+
             CREATE TABLE IF NOT EXISTS queue (
                 info_hash TEXT NOT NULL,
                 api_path TEXT NOT NULL,
@@ -163,6 +167,7 @@ class State:
             self.db.execute("INSERT OR IGNORE INTO settings VALUES ('identity',?)", (identity,))
         self.migrated_v172 = self._migrate_v172()
         self.upgraded_v173 = self._migrate_v173()
+        self._create_attention()
 
     @staticmethod
     def has_any_flag(directory: Path, keys: tuple[str, ...]) -> bool | None:
@@ -212,6 +217,9 @@ class State:
         if (any(c not in cols for c, _ddl in self._V173_COLUMNS)
                 or not flagged or not index):
             versions.append('v1.7.3')
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
+                          "AND name='torrents_attention'").fetchone():
+            versions.append('v1.7.7')
         return versions
 
     # Колонки v1.7.2: учёт проблем, попыток, Verified и перекачки.
@@ -323,6 +331,33 @@ class State:
                         (self.V173_CHECKED_OK_KEY, str(int(time.time()))))
         return done
 
+    # Короткий список: раздачи, за которыми hashd следит между проходами, —
+    # с проблемой, в перепроверке, в перекачке или проверенные, но ещё без
+    # Verified. Его ведёт сама база (индекс только по этим записям): раздача
+    # попадает в список и уходит из него вместе со сменой своего состояния.
+    # Без него каждый такой запрос читал записи всех раздач.
+    #
+    # SQLite берёт индекс, только если его условие стоит в запросе слово в
+    # слово, поэтому запросы пишутся через FROM_ATTENTION. INDEXED BY: не
+    # подошёл — ошибка сразу, а не чтение всей базы. Колонки индекса — всё, по
+    # чему раздачи отбираются и считаются.
+    _ATTENTION = ("gone_at=0 AND (status IN ('recheck','broken') "
+                  "OR redl_active=1 OR problem!='' "
+                  "OR (status='done' AND checked_ok=1 AND verified_at=0))")
+    _FROM_ATTENTION = (f'FROM torrents INDEXED BY torrents_attention '
+                       f'WHERE {_ATTENTION} ')
+
+    def _create_attention(self) -> None:
+        """Короткий список (v1.7.7). На большой базе — один раз прочитать
+        записи всех раздач."""
+        with self._lock:
+            with self.db:
+                self.db.execute(
+                    'CREATE INDEX IF NOT EXISTS torrents_attention '
+                    'ON torrents(status, redl_active, problem, gave_up, '
+                    'checked_ok, verified_at, gone_at, stall_run) '
+                    f'WHERE {self._ATTENTION}')
+
     def remap_clients(self, mapping: dict[int, int]) -> int:
         """Номера клиентов в базе → новые (переход на id WebTLO). Номера
         могут пересекаться (45 → 47, 47 → 49), поэтому через отрицательные."""
@@ -389,13 +424,13 @@ class State:
             "  coalesce(sum(redl_active=1 AND gave_up=0), 0), "
             "  coalesce(max(CASE WHEN redl_active=1 AND gave_up=0 "
             "                    THEN stall_run END), 0) "
-            "FROM torrents WHERE status='broken' AND gone_at=0").fetchone()
+            f"{self._FROM_ATTENTION} AND status='broken'").fetchone()
         return row[0] - row[1], row[1], float(row[2] or 0)
 
     def recheck_count(self) -> int:
         return self._read_conn().execute(
-            "SELECT count(*) FROM torrents WHERE status='recheck' "
-            "AND gone_at=0").fetchone()[0]
+            f"SELECT count(*) {self._FROM_ATTENTION} "
+            "AND status='recheck'").fetchone()[0]
 
     def torrent_status(self, info_hash: str) -> str:
         row = self._read_conn().execute(
@@ -428,8 +463,8 @@ class State:
         увеличен)."""
         return self._read_conn().execute(
             "SELECT info_hash, client_id, problem, stall_mark, stall_run, "
-            "stall_seen, gave_up, redl_stop FROM torrents WHERE redl_active=1 "
-            "AND gone_at=0").fetchall()
+            f"stall_seen, gave_up, redl_stop {self._FROM_ATTENTION} "
+            "AND redl_active=1").fetchall()
 
     def load_torrent_files(self, info_hash: str) -> dict[str, dict[str, Any]] | None:
         row = self._read_conn().execute(
@@ -489,6 +524,27 @@ class State:
                 self.db.executemany(
                     'UPDATE torrents SET gone_at=0 WHERE info_hash=?',
                     [(h,) for h in hashes])
+
+    def names(self) -> dict[str, str]:
+        """Имена раздач, как в qBittorrent: хэш → имя."""
+        return dict(self._read_conn().execute(
+            'SELECT info_hash, name FROM names').fetchall())
+
+    def name_of(self, info_hash: str) -> str:
+        """Имя раздачи; '' — неизвестно (она пропала из клиентов раньше,
+        чем hashd начал хранить имена)."""
+        row = self._read_conn().execute(
+            'SELECT name FROM names WHERE info_hash=?',
+            (info_hash,)).fetchone()
+        return row[0] if row else ''
+
+    def set_names(self, items: list[tuple[str, str]]) -> None:
+        if not items:
+            return
+        with self._lock:
+            with self.db:
+                self.db.executemany(
+                    'INSERT OR REPLACE INTO names VALUES (?, ?)', items)
 
     def set_save_paths(self, items: list[tuple[str, str]]) -> None:
         if not items:
@@ -765,23 +821,22 @@ class State:
             "SELECT info_hash, status, client_id, piece_checked_at, "
             "redownload_at, processed_at, problem, problem_since, tries, "
             "gave_up, snapshot, checked_ok, verified_at, stall_mark, "
-            "stall_run, stall_seen, redl_stop, redl_active, gone_at, save_path FROM torrents "
-            "WHERE (problem!='' OR status IN ('recheck','broken')) "
-            "  AND gone_at=0 "
+            f"stall_run, stall_seen, redl_stop, redl_active, gone_at, save_path {self._FROM_ATTENTION} "
+            "  AND (problem!='' OR status IN ('recheck','broken')) "
             "ORDER BY problem_since, info_hash").fetchall()
 
     def healthy_candidates(self) -> list[sqlite3.Row]:
         """Полностью проверенные раздачи, все хэши которых приняты Keepers
         API, но ещё без Verified (или с ещё не снятой проблемой)."""
         return self._read_conn().execute(
-            "SELECT t.info_hash, t.redownload_at, t.problem, t.verified_at "
-            "FROM torrents t "
-            "WHERE t.status='done' AND t.checked_ok=1 AND t.gone_at=0 "
-            "  AND (t.verified_at=0 OR t.problem!='') "
+            "SELECT info_hash, redownload_at, problem, verified_at "
+            f"{self._FROM_ATTENTION} "
+            "  AND status='done' AND checked_ok=1 "
+            "  AND (verified_at=0 OR problem!='') "
             "  AND EXISTS (SELECT 1 FROM results r "
-            "              WHERE r.info_hash=t.info_hash) "
+            "              WHERE r.info_hash=torrents.info_hash) "
             "  AND NOT EXISTS (SELECT 1 FROM results r "
-            "                  WHERE r.info_hash=t.info_hash "
+            "                  WHERE r.info_hash=torrents.info_hash "
             "                    AND r.accepted=0)").fetchall()
 
     def set_stall(self, info_hash: str, mark: float, run: float,
@@ -988,6 +1043,7 @@ class State:
                 self.db.execute('DELETE FROM queue WHERE info_hash=?', (info_hash,))
                 self.db.execute('DELETE FROM results WHERE info_hash=?', (info_hash,))
                 self.db.execute('DELETE FROM torrents WHERE info_hash=?', (info_hash,))
+                self.db.execute('DELETE FROM names WHERE info_hash=?', (info_hash,))
         return results_count, accepted_sum, queue_count, was_broken
 
     def broken_due(self, older_than_hours: float) -> list[sqlite3.Row]:
@@ -996,9 +1052,8 @@ class State:
         cutoff = time.time() - older_than_hours * 3600
         return self._read_conn().execute(
             "SELECT info_hash, problem, redownload_at, tries, gave_up, "
-            "snapshot, processed_at FROM torrents "
-            "WHERE status='broken' "
-            "  AND redl_active=0 AND gone_at=0 "
+            f"snapshot, processed_at {self._FROM_ATTENTION} "
+            "  AND status='broken' AND redl_active=0 "
             "  AND processed_at < ?", (cutoff,)).fetchall()
 
     def reset_alien_to_new(self, older_than_hours: float = 72.0) -> list[str]:

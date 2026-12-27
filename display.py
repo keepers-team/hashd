@@ -16,9 +16,9 @@ except ImportError:
 def format_bytes(value: float) -> str:
     for unit in ('Б', 'КБ', 'МБ', 'ГБ', 'ТБ'):
         if value < 1024 or unit == 'ТБ':
-            return f'{value:.1f} {unit}'
+            return f'{value:,.1f} {unit}'
         value /= 1024
-    return f'{value:.1f} ТБ'
+    return f'{value:,.1f} ТБ'
 
 
 def format_eta(seconds: float) -> str:
@@ -53,7 +53,8 @@ def format_span(seconds: float) -> str:
 
 
 def format_count(n: int) -> str:
-    return f'{n:,}'.replace(',', ' ')
+    """1234567 → «1,234,567» (Десятичная часть везде через точку)."""
+    return f'{n:,}'
 
 
 def truncate(text: str, n: int) -> str:
@@ -390,24 +391,26 @@ class HashLive:
             for _, prog in devices:
                 yield self._render_device(prog)
         yield Text()
-        parts = [f'В очереди файлов: {q_files}',
-                 f'Хэшей посчитано: {hashed} · Принято Keepers API: {uploaded}']
+        parts = [f'В очереди файлов: {format_count(q_files)}',
+                 f'Хэшей посчитано: {format_count(hashed)} · '
+                 f'Принято Keepers API: {format_count(uploaded)}']
         if pending == 0:
             parts.append('Ждут отправки: 0')
         elif upload_busy:
             if waiting_network:
                 parts.append(f'{api_wait or "Keepers API не отвечает"} '
-                             f'· Ждут отправки: {pending}')
+                             f'· Ждут отправки: {format_count(pending)}')
             else:
-                parts.append(f'Идёт отправка: {pending}')
+                parts.append(f'Идёт отправка: {format_count(pending)}')
         else:
-            parts.append(f'Ждут отправки: {pending} (Отправка с {threshold})')
+            parts.append(f'Ждут отправки: {format_count(pending)} '
+                         f'(Отправка с {format_count(threshold)})')
         if broken:
-            parts.append(f'Проблемных: {broken}')
+            parts.append(f'Проблемных: {format_count(broken)}')
         if redl_active:
             limit = (', без срока' if redl_limit == 'без срока'
                      else f' из {redl_limit}')
-            parts.append(f'Перекачка: {redl_active} (Без движения до '
+            parts.append(f'Перекачка: {format_count(redl_active)} (Без движения до '
                          f'{format_span(redl_stall)}{limit})')
         # Перепроверка: постоянный счётчик (status='recheck') + детали
         # активной фазы, если она идёт в этом проходе.
@@ -415,12 +418,13 @@ class HashLive:
             if recheck_shown and (recheck_active or recheck_queued
                                   or recheck_ok or recheck_fail):
                 parts.append(
-                    f'Перепроверка: {recheck_pending} '
+                    f'Перепроверка: {format_count(recheck_pending)} '
                     f'(Дисков в работе: {recheck_active} из {recheck_total}'
-                    f' · В очереди: {recheck_queued}'
-                    f' · Прошли: {recheck_ok} · Не прошли: {recheck_fail})')
+                    f' · В очереди: {format_count(recheck_queued)}'
+                    f' · Прошли: {format_count(recheck_ok)}'
+                    f' · Не прошли: {format_count(recheck_fail)})')
             else:
-                parts.append(f'Перепроверка: {recheck_pending}')
+                parts.append(f'Перепроверка: {format_count(recheck_pending)}')
         yield Text.from_markup(' · '.join(parts))
         if errors:
             for err in errors:
@@ -470,7 +474,7 @@ class HashLive:
         yield Text.assemble(
             Text(f'{"Клиенты":<9}', style='bold cyan'),
             _bar(pct, width),
-            Text(f' {f"{done}/{total}":<22}'),
+            Text(f' {f"{format_count(done)}/{format_count(total)}":<22}'),
             Text(f'{pct*100:5.1f}%', style='bold'),
         )
         if goal > 0:
@@ -479,7 +483,7 @@ class HashLive:
             yield Text.assemble(
                 Text(f'{"Раздачи":<9}', style='bold cyan'),
                 _bar(pct, width),
-                Text(f' {f"{seen:,}/{goal:,}".replace(",", " "):<22}'),
+                Text(f' {f"{seen:,}/{goal:,}":<22}'),
                 Text(f'{pct*100:5.1f}%', style='bold'),
             )
 
@@ -505,7 +509,7 @@ class HashLive:
             eta_str = '—'
 
         width = 22
-        speed_str = f'{agg_speed:6.1f} МБ/с'
+        speed_str = f'{agg_speed:7,.1f} МБ/с'
         bytes_str = f'{format_bytes(done_bytes)}/{format_bytes(total_bytes)}'
         return Text.assemble(
             Text(f'{"Всего:":>4} ', style='bold yellow'),
@@ -527,13 +531,13 @@ class HashLive:
         """
         pct = done / max(1, total)
         width = 22
-        torrents_str = f'{done}/{total} раздач'
+        torrents_str = f'{format_count(done)}/{format_count(total)} раздач'
         elapsed = (max(0.0, time.monotonic() - start_ts)
                    if start_ts > 0 else 0.0)
         if elapsed > 0.5 and 0 < done < total:
             rate = done / elapsed  # раздач в секунду
             eta_str = format_eta((total - done) / rate)
-            rate_str = f'{rate:6.1f} разд/с'
+            rate_str = f'{rate:6,.1f} разд/с'
         else:
             eta_str = '—'
             rate_str = f'{"—":>6} разд/с'
@@ -554,19 +558,22 @@ class HashLive:
             Text(f'{truncate(cp.comment, 22):<22} ', style='bold cyan'),
             Text(f'{(cp.phase or ""):<18} '),
             _bar(pct, width),
-            Text(f' {cp.done:>5}/{cp.total:<5} {pct*100:5.1f}%'),
+            Text(f' {format_count(cp.done):>6}/{format_count(cp.total):<6} '
+                 f'{pct*100:5.1f}%'),
         )
 
     @staticmethod
     def _render_device(prog: DeviceProgress) -> Text:
         pct = prog.files_done / max(1, prog.files_total)
         width = 22
-        # Обе ветки — одинаковой ширины (11 символов), чтобы колонки
+        # Обе ветки — одинаковой ширины (12 символов), чтобы колонки
         # в выводе не разъезжались.
-        speed = (f'{prog.speed_mb_s:6.1f} МБ/с' if prog.speed_mb_s > 0
-                 else f'{"—":>6} МБ/с')
-        files_info = f'{prog.files_done}/{prog.files_total} файлов'
-        err_info = f' [red]{prog.files_error} ош.[/]' if prog.files_error else ''
+        speed = (f'{prog.speed_mb_s:7,.1f} МБ/с' if prog.speed_mb_s > 0
+                 else f'{"—":>7} МБ/с')
+        files_info = (f'{format_count(prog.files_done)}/'
+                      f'{format_count(prog.files_total)} файлов')
+        err_info = (f' [red]{format_count(prog.files_error)} ош.[/]'
+                    if prog.files_error else '')
         bytes_info = (f'{format_bytes(prog.bytes_done)}/{format_bytes(prog.bytes_total)}'
                       if prog.bytes_total else format_bytes(prog.bytes_done))
         current = (prog.current_file or '')[-55:]

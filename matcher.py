@@ -16,6 +16,7 @@ import stat
 from typing import Any
 
 from config import fmt_ts
+from display import format_count
 from workers import _normalize_for_match, long_path
 
 
@@ -873,8 +874,8 @@ def write_waiting_report(
     w = out.append
     total_missing = sum(len(m) for _, m in details.values())
     w(f'=== hashd: Проблемы и ожидание — {fmt_ts()} ===\n')
-    w(f'Проблемных раздач: {len(problems)} · Ждут файлов: '
-      f'{len(details)} (Не хватает файлов: {total_missing}).\n\n')
+    w(f'Проблемных раздач: {format_count(len(problems))} · Ждут файлов: '
+      f'{format_count(len(details))} (Не хватает файлов: {format_count(total_missing)}).\n\n')
 
     w('Проблемы:\n')
     if not problems:
@@ -914,15 +915,15 @@ def write_waiting_report(
         for _p, reason, _e, _d in missing:
             key = reason.split(':', 1)[0]
             by_reason[key] = by_reason.get(key, 0) + 1
-        summary = ', '.join(f'{r}:{n}' for r, n in sorted(by_reason.items()))
-        w(f'\nРаздача {h} · Нет файлов: {len(missing)} из {total_files} '
-          f'({summary})\n')
+        summary = ', '.join(f'{r}:{format_count(n)}' for r, n in sorted(by_reason.items()))
+        w(f'\nРаздача {h} · Нет файлов: {format_count(len(missing))} из '
+          f'{format_count(total_files)} ({summary})\n')
         for p, reason, expected, disk in missing:
             if disk is not None:
-                w(f'  {p} · Причина: {reason} · Размер: {expected} '
-                  f'· На диске: {disk}\n')
+                w(f'  {p} · Причина: {reason} · Размер: {format_count(expected)} '
+                  f'· На диске: {format_count(disk)}\n')
             else:
-                w(f'  {p} · Причина: {reason} · Размер: {expected}\n')
+                w(f'  {p} · Причина: {reason} · Размер: {format_count(expected)}\n')
     try:
         with tmp.open('w', encoding='utf-8') as f:
             f.write(''.join(out))

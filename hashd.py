@@ -39,7 +39,7 @@ from config import (
     to_log_tz, webtlo_clients, _UPGRADEABLE,
 )
 from core import Http, RequestError, TorrentClient
-from display import format_span
+from display import format_count, format_span
 from engine import Hasher, lower_priority, _short_error_msg
 from matcher import map_save_path
 from state import ProcessLock, State
@@ -309,10 +309,6 @@ class SetupPool(ThreadPoolExecutor):
             self.shutdown(wait=False, cancel_futures=True)
             return False
         return super().__exit__(exc_type, exc, tb)
-
-
-def _fmt_int(n: int) -> str:
-    return f'{n:,}'.replace(',', ' ')
 
 
 def _fmt_num(value: float) -> str:
@@ -634,7 +630,7 @@ class SetupWizard:
         if self.webtlo_login:
             user += f' ({self.webtlo_login})'
         self.say(f'  Пользователь форума: {user}')
-        clients = f'  Клиентов qBittorrent: {len(c.clients)}'
+        clients = f'  Клиентов qBittorrent: {format_count(len(c.clients))}'
         if self.webtlo_skipped:
             n = len(self.webtlo_skipped)
             clients += (f' (Пропущено {n}: '
@@ -913,7 +909,7 @@ class SetupWizard:
         self.explain(
             f'Списки раздач получены от {len(actual)} из {total} '
             f'{_plural(total, "клиента", "клиентов", "клиентов")}: '
-            f'{_fmt_int(n_torrents)} '
+            f'{format_count(n_torrents)} '
             f'{_plural(n_torrents, "раздача", "раздачи", "раздач")}.')
 
         diffs = [(cc, webtlo[cc.id], set(actual[cc.id]))
@@ -988,10 +984,10 @@ class SetupWizard:
                      'потоки только замедляют чтение.')
         for label, key, n_clients, n_torrents in found:
             self.say()
-            line = (f'Диск {label} — {_fmt_int(n_clients)} '
+            line = (f'Диск {label} — {format_count(n_clients)} '
                     f'{_plural(n_clients, "клиент", "клиента", "клиентов")}')
             if n_torrents:
-                line += (f', {_fmt_int(n_torrents)} '
+                line += (f', {format_count(n_torrents)} '
                          f'{_plural(n_torrents, "раздача", "раздачи", "раздач")}')
             self.say(line + '.')
             current = self.disks.get(key)
@@ -1511,14 +1507,14 @@ def main(argv: list[str] | None = None) -> int:
             fixed = state.upgraded_v173.get('checked_ok', 0)
             if fixed:
                 log.info('База обновлена для v1.7.3: Раздач с пройденной '
-                         'полной проверкой hashd — %d. Они получат Verified, '
-                         'когда все их хэши будут приняты Keepers API.', fixed)
+                         'полной проверкой hashd — %s. Они получат Verified, '
+                         'когда все их хэши будут приняты Keepers API.', format_count(fixed))
             if cleaned is not None:
                 kept, dropped = cleaned
                 log.info('Логи v1.7.1 разобраны: Из errors.log убраны '
                          'проблемы раздач (Они уже есть в broken.log) · '
-                         'Ошибок оставлено %d · Строк убрано %d.',
-                         kept, dropped)
+                         'Ошибок оставлено %s · Строк убрано %s.',
+                         format_count(kept), format_count(dropped))
 
             lower_priority()
             hasher = Hasher(config, state, console,

@@ -295,6 +295,11 @@ class Hasher:
         self._pass_hashes = 0
         self._pass_sent = 0
         self._last_refresh_ts = 0.0
+        # Между проходами числа на экране меняет только фоновая проверка
+        # (TagReconcileThread): считаются снова сразу после неё, а не каждые
+        # REFRESH_TTL_SECONDS.
+        self._between_passes = False
+        self._counts_changed = threading.Event()
         # Обновления только что проверены при запуске (hashd.main).
         self._update_checked = time.monotonic()
         self._cached_queue_files = 0
@@ -412,12 +417,18 @@ class Hasher:
             name, client = t.name, self._client_label(t.client_id)
         else:
             rec = self.state.record(h)
-            name = '?'
+            name = self.state.name_of(h) or '?'
             client = self._client_label(rec['client_id']) if rec else '?'
         extra = ''.join(f' {k}={v!r}' if isinstance(v, str) else f' {k}={v}'
                         for k, v in fields.items())
         self.broken_log.info('torrent=%s event=%s name=%r client=%r%s',
                              h, event, name, client, extra)
+
+    def _named(self, h: str) -> str:
+        """Раздача, которой нет в клиентах: «Имя» (хэш) или один хэш, если
+        имя неизвестно."""
+        name = self.state.name_of(h)
+        return f'«{name}» ({h})' if name else h
 
     def _report_problem(self, msg: str) -> None:
         """Найденная и обработанная проблема раздачи: экран и hashd.log
@@ -553,8 +564,8 @@ class Hasher:
                 a, r, e = self._reconcile_client(cid, items, progress)
                 added, removed, errors = added + a, removed + r, errors + e
         if added or removed or errors:
-            log.info('Метки: Поставлено %d · Снято %d · Ошибок %d.',
-                     added, removed, errors)
+            log.info('Метки: Поставлено %s · Снято %s · Ошибок %s.',
+                     format_count(added), format_count(removed), format_count(errors))
 
     def _reconcile_client(self, cid: int, items: dict[str, Torrent],
                           progress: Step) -> tuple[int, int, int]:
@@ -875,7 +886,9 @@ class Hasher:
 
     def _refresh_overall(self, force: bool = False) -> None:
         now = time.monotonic()
-        if not force and now - self._last_refresh_ts < REFRESH_TTL_SECONDS:
+        fresh = (not self._counts_changed.is_set() if self._between_passes
+                 else now - self._last_refresh_ts < REFRESH_TTL_SECONDS)
+        if fresh and not force:
             self.live.set_overall(
                 hashed=self._c_hashed,
                 uploaded=self._c_uploaded,
@@ -893,6 +906,7 @@ class Hasher:
             )
             return
         self._last_refresh_ts = now
+        self._counts_changed.clear()      # До чтения: изменится во время него — прочитаем ещё раз.
         self._cached_queue_files = self.state.queue_count()
         (self._cached_broken, self._cached_redl,
          self._cached_stall) = self.state.broken_split()
@@ -948,16 +962,16 @@ class Hasher:
                             f'API {format_count(uploaded)} · Ждут отправки '
                             f'{format_count(pending)}')
         if pending > 0:
-            log.info('Хэшей, не отправленных с прошлого запуска: %d — Будут '
-                     'отправлены в Keepers API.', pending)
+            log.info('Хэшей, не отправленных с прошлого запуска: %s — Будут '
+                     'отправлены в Keepers API.', format_count(pending))
         if qrows or planned:
             log.info('Чтение, не законченное в прошлый раз, сброшено: Файлов '
-                     'в очереди %d · Раздач %d — Их файлы будут найдены и '
-                     'прочитаны заново.', qrows, planned)
+                     'в очереди %s · Раздач %s — Их файлы будут найдены и '
+                     'прочитаны заново.', format_count(qrows), format_count(planned))
         if repaired:
             log.info('Исправление базы: Раздач, принятых только по '
-                     'перепроверке qBittorrent — %d. Они один раз пройдут '
-                     'полную проверку hashd.', repaired)
+                     'перепроверке qBittorrent — %s. Они один раз пройдут '
+                     'полную проверку hashd.', format_count(repaired))
         self._refresh_overall(force=True)
 
     # --- Фаза 1: обнаружение --------------------------------------------
@@ -1019,13 +1033,14 @@ class Hasher:
                             n_wait += 1
                         else:
                             n_incomplete += 1
-                    parts = [f'В работе {n_work}']
+                    parts = [f'В работе {format_count(n_work)}']
                     if n_incomplete:
-                        parts.append(f'Неполных {n_incomplete}')
+                        parts.append(f'Неполных {format_count(n_incomplete)}')
                     if n_err:
-                        parts.append(f'С ошибкой {n_err}')
+                        parts.append(f'С ошибкой {format_count(n_err)}')
                     if n_wait:
-                        parts.append(f'Проверяются или переносятся {n_wait}')
+                        parts.append('Проверяются или переносятся '
+                                     f'{format_count(n_wait)}')
                     totals['work'] += n_work
                     totals['incomplete'] += n_incomplete
                     totals['err'] += n_err
@@ -1033,7 +1048,8 @@ class Hasher:
                     # Строка клиента — при первом проходе и когда числа
                     # изменились; на экране — только если есть раздачи с
                     # ошибкой, полный список — в hashd.log.
-                    line = f'Раздач {len(items)}: {" · ".join(parts)}'
+                    line = (f'Раздач {format_count(len(items))}: '
+                            f'{" · ".join(parts)}')
                     if self._client_lines.get(cid) != line:
                         self._client_lines[cid] = line
                         log.info('[%s] %s.', label, line,
@@ -1049,17 +1065,19 @@ class Hasher:
             self._present = present
             self._found = found
             self._client_errors = client_errors
-        parts = [f'В работе {totals["work"]}']
+        parts = [f'В работе {format_count(totals["work"])}']
         if totals['incomplete']:
-            parts.append(f'Неполных {totals["incomplete"]}')
+            parts.append(f'Неполных {format_count(totals["incomplete"])}')
         if totals['err']:
-            parts.append(f'С ошибкой {totals["err"]}')
+            parts.append(f'С ошибкой {format_count(totals["err"])}')
         if totals['wait']:
-            parts.append(f'Проверяются или переносятся {totals["wait"]}')
-        log.info('Клиентов отвечает %d из %d · Раздач %d (Без повторов %d) '
+            parts.append('Проверяются или переносятся '
+                         f'{format_count(totals["wait"])}')
+        log.info('Клиентов отвечает %s из %s · Раздач %s (Без повторов %s) '
                  '· %s.',
-                 n_clients - len(client_errors), n_clients, seen,
-                 len(present), ' · '.join(parts))
+                 format_count(n_clients - len(client_errors)),
+                 format_count(n_clients), format_count(seen),
+                 format_count(len(present)), ' · '.join(parts))
         if seen and seen != self._discover_goal and not client_errors:
             self._discover_goal = seen
             self.state.set_value('discover_total', str(seen))
@@ -1129,8 +1147,8 @@ class Hasher:
                     d.pop(cid, None)
         if first and ch.remap:
             log.info('Номера клиентов hashd теперь как в WebTLO: Изменено '
-                     'номеров %d (Раздач в базе %d · path-map и root '
-                     'обновлены тоже).', len(ch.remap), moved)
+                     'номеров %s (Раздач в базе %s · path-map и root '
+                     'обновлены тоже).', format_count(len(ch.remap)), format_count(moved))
         for c in ch.added:
             log.info('[%s] Новый клиент в WebTLO — Добавлен в hashd.',
                      c.label)
@@ -1208,8 +1226,8 @@ class Hasher:
                     self.state.reset_partial_to_parsed(h)
                     reset.append(h)
         if reset:
-            log.info('Докачались раздачи, прочитанные неполными: %d — Будут '
-                     'прочитаны заново с полной проверкой hashd.', len(reset))
+            log.info('Докачались раздачи, прочитанные неполными: %s — Будут '
+                     'прочитаны заново с полной проверкой hashd.', format_count(len(reset)))
         return reset
 
     def _partial_done(self, h: str) -> bool:
@@ -1301,13 +1319,14 @@ class Hasher:
             self._file_buffer.pop(h, None)
             self.state.mark_gone(h)
             log.info('Раздачи %s нет ни в одном клиенте (Была в %s): Запись и '
-                     'хэши хранятся %d дней.', h, self._client_label(cid),
+                     'хэши хранятся %d дней.', self._named(h),
+                     self._client_label(cid),
                      GONE_KEEP_DAYS, extra={'file_only': True})
             self._story(h, 'gone_from_client', None,
                         keep_days=GONE_KEEP_DAYS)
         for h in expired:
             log.info('Раздача %s: %d дней нет ни в одном клиенте — Удалена '
-                     'из базы вместе с хэшами.', h, GONE_KEEP_DAYS,
+                     'из базы вместе с хэшами.', self._named(h), GONE_KEEP_DAYS,
                      extra={'file_only': True})
             self._story(h, 'deleted_after_gone', None)
             results_n, accepted_n, _q_n, _wb = self.state.delete_torrent(h)
@@ -1333,28 +1352,48 @@ class Hasher:
                         redownloading=redownloading)
         if to_update:
             self.state.update_torrents_client_bulk(to_update)
+        self._save_names({*existing, *(h for h, _ in new_hashes),
+                          *(h for h, _, _ in forgotten)})
 
         if protected_by_client or protected_unknown:
-            parts = [f'{self._client_label(c)}: {n}'
+            parts = [f'{self._client_label(c)}: {format_count(n)}'
                      for c, n in sorted(protected_by_client.items())]
             if protected_unknown:
-                parts.append(f'Клиент неизвестен: {protected_unknown}')
+                parts.append('Клиент неизвестен: '
+                             f'{format_count(protected_unknown)}')
             total = sum(protected_by_client.values()) + protected_unknown
             log.info('Обновление списка раздач: Не трогаем раздачи клиентов, '
-                     'которые не отвечают — %d: %s.', total, ', '.join(parts))
+                     'которые не отвечают — %s: %s.', format_count(total),
+                     ', '.join(parts))
 
         # Всегда три числа: новые, пропавшие (хранятся GONE_KEEP_DAYS
         # дней), вернувшиеся; остальное — когда было.
-        parts = [f'Новых {len(new_hashes)}', f'Пропало {len(newly_gone)}',
-                 f'Вернулось {len(back)}']
+        parts = [f'Новых {format_count(len(new_hashes))}',
+                 f'Пропало {format_count(len(newly_gone))}',
+                 f'Вернулось {format_count(len(back))}']
         if forgotten:
-            parts.append(f'Восстановлено по меткам {len(forgotten)}')
+            parts.append('Восстановлено по меткам '
+                         f'{format_count(len(forgotten))}')
         if to_update:
-            parts.append(f'Перешли в другой клиент {len(to_update)}')
+            parts.append('Перешли в другой клиент '
+                         f'{format_count(len(to_update))}')
         if expired:
-            parts.append(f'Удалено {len(expired)} (Пропали больше '
+            parts.append(f'Удалено {format_count(len(expired))} (Пропали больше '
                          f'{GONE_KEEP_DAYS} дней назад)')
         return ' · '.join(parts)
+
+    def _save_names(self, known: set[str]) -> None:
+        """Имена раздач базы — как сейчас в клиентах: broken.log и hashd.log
+        покажут имя и тогда, когда раздачи уже нет ни в одном клиенте."""
+        saved = self.state.names()
+        with self._found_lock:
+            present = list(self._present)
+        changed = []
+        for h in present:
+            t = self._copy(h) if h in known else None
+            if t is not None and t.name and saved.get(h) != t.name:
+                changed.append((h, t.name))
+        self.state.set_names(changed)
 
     # --- Проблемы, которые видны по состоянию в qBittorrent --------------
 
@@ -1528,11 +1567,11 @@ class Hasher:
             mass.update(members)
             where = (self._client_label(key) if kind == 'клиент' else key)
             next_pass = self._next_pass_text()
-            log.warning('Разом ушли в ошибку раздач %d (%s %s) — Похоже, дело '
+            log.warning('Разом ушли в ошибку раздач %s (%s %s) — Похоже, дело '
                         'в диске или клиенте, а не в раздачах. Перепроверку '
                         'не запускаем. %s hashd посмотрит их файлы: Все на '
                         'месте — Перепроверка в qBittorrent, по одной раздаче '
-                        'на диск · Нет — Ждём дальше.', len(members),
+                        'на диск · Нет — Ждём дальше.', format_count(len(members)),
                         kind[:1].upper() + kind[1:], where,
                         next_pass[:1].upper() + next_pass[1:])
             for h in fresh:
@@ -1584,9 +1623,11 @@ class Hasher:
                     continue
                 bad += 1
                 self._place_wait(h, t, rec, back, waiting)
-        log.info('Раздачи, сменившие папку или вернувшиеся в клиент: %d · '
-                 'Файлы на месте у %d%s.', len(moved), len(moved) - bad,
-                 f' · Ждут файлы {bad} (Список — waiting.log)' if bad else '')
+        log.info('Раздачи, сменившие папку или вернувшиеся в клиент: %s · '
+                 'Файлы на месте у %s%s.', format_count(len(moved)),
+                 format_count(len(moved) - bad),
+                 f' · Ждут файлы {format_count(bad)} (Список — waiting.log)'
+                 if bad else '')
 
     def _next_pass_text(self) -> str:
         if self.config.once:
@@ -1670,17 +1711,17 @@ class Hasher:
             self._story(h, 'waiting_for_place', t, state=t.state,
                         save_path=t.save_path, missing=missing, files=total)
         self._place_detail[h] = (
-            f'Нет файлов: {missing} из {total} · Например: {first}' if folder
-            and total else f'Нет папки: {t.save_path}')
+            f'Нет файлов: {format_count(missing)} из {format_count(total)} · '
+            f'Например: {first}' if folder and total else f'Нет папки: {t.save_path}')
         waiting.setdefault(t.client_id, []).append((t, folder, missing, total))
 
     def _place_report(self, back: dict, waiting: dict) -> None:
         """Одно предупреждение на клиент: файлы вернулись (перепроверка)
         или всё ещё нет (ждём, что дальше)."""
         for cid, items in sorted(back.items()):
-            log.warning('[%s] Все файлы снова на месте у раздач: %d — '
+            log.warning('[%s] Все файлы снова на месте у раздач: %s — '
                         'Перепроверка в qBittorrent, по одной раздаче на '
-                        'диск.', self._client_label(cid), len(items))
+                        'диск.', self._client_label(cid), format_count(len(items)))
             for h, t in items:
                 # Всегда через _phase_recheck (по одной на диск), и там
                 # файлы смотрятся ещё раз перед самой перепроверкой.
@@ -1694,17 +1735,20 @@ class Hasher:
             parts = []
             if no_folder:
                 shown = ', '.join(no_folder[:3])
-                more = f' и ещё {len(no_folder) - 3}' if len(no_folder) > 3 else ''
+                more = (f' и ещё {format_count(len(no_folder) - 3)}'
+                        if len(no_folder) > 3 else '')
                 parts.append(f'Нет папки: {shown}{more}')
             if with_folder:
                 parts.append(f'Нет файлов: '
-                             f'{sum(m for m, _n in with_folder)} из '
-                             f'{sum(n for _m, n in with_folder)} в раздачах: '
-                             f'{len(with_folder)}')
-            log.warning('[%s] Ждут свои файлы раздач: %d (%s). Перепроверку '
+                             f'{format_count(sum(m for m, _n in with_folder))} '
+                             'из '
+                             f'{format_count(sum(n for _m, n in with_folder))} '
+                             'в раздачах: '
+                             f'{format_count(len(with_folder))}')
+            log.warning('[%s] Ждут свои файлы раздач: %s (%s). Перепроверку '
                         'не запускаем, иначе qBittorrent перекачает всё. '
                         'Файлы посмотрим снова %s. Список — waiting.log.',
-                        self._client_label(cid), len(items),
+                        self._client_label(cid), format_count(len(items)),
                         ' · '.join(parts), self._next_pass_text())
 
     def _problem_tag_found(self, cands: list[Torrent],
@@ -1776,7 +1820,7 @@ class Hasher:
                         changed=r['snapshot'] != self._snapshot(t))
         if retried:
             log.info('Новая попытка для проблемных раздач (Прошло '
-                     'broken_recheck_hours): %d.', len(retried))
+                     'broken_recheck_hours): %s.', format_count(len(retried)))
             self._reconcile_tags(hashes=set(retried))
         return retried
 
@@ -1895,8 +1939,8 @@ class Hasher:
             max_workers = min(PARSE_AUTO_WORKERS, total)
         else:
             max_workers = min(self.config.parse_concurrency, total)
-        log.info('Разбор .torrent: Раздач %d · Клиентов %d · Потоков %d.',
-                 total, len(by_client), max_workers)
+        log.info('Разбор .torrent: Раздач %s · Клиентов %s · Потоков %d.',
+                 format_count(total), format_count(len(by_client)), max_workers)
 
         def worker_one(info_hash: str
                        ) -> tuple[str, dict | None, int, bytes,
@@ -1974,10 +2018,10 @@ class Hasher:
                                  info_hash,
                                  SKIP_REASON_TEXT.get(skip_reason,
                                                       skip_reason))
-                log.debug('Раздача «%s» (%s): Разобран .torrent · Файлов %d · '
-                          'Кодировка %s · Кусок %d байт · Кусков %d',
-                          name, info_hash, len(files_map), encoding,
-                          piece_length, len(pieces) // 20)
+                log.debug('Раздача «%s» (%s): Разобран .torrent · Файлов %s · '
+                          'Кодировка %s · Кусок %s байт · Кусков %s',
+                          name, info_hash, format_count(len(files_map)), encoding,
+                          format_count(piece_length), format_count(len(pieces) // 20))
             if cid is not None:
                 self.live.client_done(cid)
 
@@ -2014,11 +2058,11 @@ class Hasher:
             raise
 
         if self._alien_skipped > 0:
-            log.info('Пропущено раздач не с rutracker.org: %d '
-                     '(Список — alien.log).', self._alien_skipped)
+            log.info('Пропущено раздач не с rutracker.org: %s '
+                     '(Список — alien.log).', format_count(self._alien_skipped))
         parsed = self.state.torrents_by_status('parsed')
-        log.info('Разбор .torrent завершён: Раздач готово к поиску файлов %d.',
-                 len(parsed))
+        log.info('Разбор .torrent завершён: Раздач готово к поиску файлов %s.',
+                 format_count(len(parsed)))
 
     # --- Фаза 4: план ---------------------------------------------------
 
@@ -2098,11 +2142,13 @@ class Hasher:
             mi = result.mangled_info
             log.warning(
                 'Раздача «%s» (%s, %s): qBittorrent испортил имена файлов '
-                '(%d из %d путей с «___» или U+FFFD) — Может помочь '
+                '(%s из %s путей с «___» или U+FFFD) — Может помочь '
                 'перепроверка в qBittorrent. Папка: %s', t.name, label,
-                info_hash, mi['mangled_paths'], mi['total'], root_str)
+                info_hash, format_count(mi['mangled_paths']),
+                format_count(mi['total']), root_str)
             self._story(info_hash, 'qbittorrent_mangled', t,
-                        mangled=f'{mi["mangled_paths"]}/{mi["total"]}',
+                        mangled=f'{format_count(mi["mangled_paths"])}/'
+                                f'{format_count(mi["total"])}',
                         root=root_str, encoding=encoding_used or '?')
             result.missing = [
                 (p, 'qbittorrent_mangled' if r == 'not_in_native' else r,
@@ -2112,9 +2158,9 @@ class Hasher:
 
         if result.verdict == 'broken_all':
             if not already_rechecked and self._should_recheck(info_hash):
-                log.info('Раздача «%s» (%s): Ни один из %d файлов не совпал '
+                log.info('Раздача «%s» (%s): Ни один из %s файлов не совпал '
                          '— Перепроверка в qBittorrent.',
-                         t.name, info_hash, result.total_files)
+                         t.name, info_hash, format_count(result.total_files))
                 self._recheck_problem(info_hash, t, 'broken_all', 'problem',
                                       root=root_str,
                                       encoding=encoding_used or '?')
@@ -2127,7 +2173,8 @@ class Hasher:
             api_root_name = first_parts[0] if first_parts else '?'
             self._report_problem(
                 f'Раздача «{t.name}» ({label}, {info_hash}): Ни один из '
-                f'{result.total_files} файлов не совпал с файлами в клиенте '
+                f'{format_count(result.total_files)} файлов не совпал с '
+                f'файлами в клиенте '
                 f'(Папка в .torrent: «{api_root_name}») — Метка !broken!.')
             self._found_problem_broken(
                 info_hash, t, 'broken_all', root=root_str,
@@ -2137,9 +2184,9 @@ class Hasher:
 
         if result.verdict == 'broken_mismatch':
             if not already_rechecked and self._should_recheck(info_hash):
-                log.info('Раздача «%s» (%s): Размер не совпадает у файлов: %d '
+                log.info('Раздача «%s» (%s): Размер не совпадает у файлов: %s '
                          '— Перепроверка в qBittorrent.',
-                         t.name, info_hash, len(result.client_mismatched))
+                         t.name, info_hash, format_count(len(result.client_mismatched)))
                 self._recheck_problem(info_hash, t, 'size_mismatch', 'problem',
                                       files=len(result.client_mismatched))
                 return 'recheck', [], result.total_files
@@ -2151,12 +2198,13 @@ class Hasher:
             else:
                 hint = 'qBittorrent показывает размер не такой, как в .torrent'
             sample = [
-                f'{m["api_path"]} ({m["size"]} → '
-                f'{m.get("disk_size") if m.get("disk_size") is not None else m["native_size"]})'
+                f'{m["api_path"]} ({format_count(m["size"])} → '
+                + format_count(m['disk_size'] if m.get('disk_size') is not None
+                               else m['native_size']) + ')'
                 for m in result.client_mismatched[:5]]
             self._report_problem(
                 f'Раздача «{t.name}» ({label}, {info_hash}): Размер не '
-                f'совпадает у файлов: {len(result.client_mismatched)} '
+                f'совпадает у файлов: {format_count(len(result.client_mismatched))} '
                 f'({hint}) — Метка !broken!.')
             self._found_problem_broken(
                 info_hash, t, 'size_mismatch',
@@ -2169,21 +2217,24 @@ class Hasher:
                 self._report_problem(
                     f'Раздача «{t.name}» ({label}, {info_hash}): После '
                     f'перепроверки qBittorrent показывает 100%, а на диске '
-                    f'нет {len(result.missing)} из {result.total_files} '
+                    f'нет {format_count(len(result.missing))} из '
+                    f'{format_count(result.total_files)} '
                     f'файлов — Метка !broken!.')
                 self._found_problem_broken(
                     info_hash, t, 'waiting_after_recheck', root=root_str,
-                    missing=f'{len(result.missing)}/{result.total_files}',
+                    missing=(f'{format_count(len(result.missing))}/'
+                             f'{format_count(result.total_files)}'),
                     sample=repr(sample), encoding=encoding_used or '?')
                 return 'broken', [], result.total_files
 
             if self._should_recheck(info_hash):
-                log.info('Раздача «%s» (%s): На диске нет %d из %d файлов — '
+                log.info('Раздача «%s» (%s): На диске нет %s из %s файлов — '
                          'Перепроверка в qBittorrent.', t.name, info_hash,
-                         len(result.missing), result.total_files)
+                         format_count(len(result.missing)), format_count(result.total_files))
                 self._recheck_problem(
                     info_hash, t, 'waiting', 'problem', root=root_str,
-                    missing=f'{len(result.missing)}/{result.total_files}')
+                    missing=(f'{format_count(len(result.missing))}/'
+                             f'{format_count(result.total_files)}'))
                 return 'recheck', [], result.total_files
 
             self.state.set_torrent_status(info_hash, 'waiting')
@@ -2259,8 +2310,8 @@ class Hasher:
         if workers <= 0:
             workers = min(16, len(todo))
         workers = min(workers, len(todo))
-        log.info('Поиск файлов на диске: Раздач %d · Потоков %d.',
-                 len(todo), workers)
+        log.info('Поиск файлов на диске: Раздач %s · Потоков %d.',
+                 format_count(len(todo)), workers)
 
         try:
             if workers <= 1:
@@ -2292,19 +2343,21 @@ class Hasher:
                 for _p, reason, _e, _d in missing:
                     key = reason.split(':', 1)[0]
                     reasons[key] = reasons.get(key, 0) + 1
-            reasons_str = ', '.join(f'{r} {n}'
+            reasons_str = ', '.join(f'{r} {format_count(n)}'
                                     for r, n in sorted(reasons.items()))
-            log.info('Поиск файлов завершён: К чтению %d · Уже прочитаны %d '
-                     '· Ждут файлы %d (Не найдено файлов %d: %s · Список — '
-                     'waiting.log) · !broken! %d · На перепроверку %d.',
-                     counts['planned'], counts['done'],
-                     counts['waiting'], total_missing, reasons_str,
-                     counts['broken'], counts['recheck'])
+            log.info('Поиск файлов завершён: К чтению %s · Уже прочитаны %s '
+                     '· Ждут файлы %s (Не найдено файлов %s: %s · Список — '
+                     'waiting.log) · !broken! %s · На перепроверку %s.',
+                     format_count(counts['planned']), format_count(counts['done']),
+                     format_count(counts['waiting']), format_count(total_missing), reasons_str,
+                     format_count(counts['broken']), format_count(counts['recheck']))
         else:
-            log.info('Поиск файлов завершён: К чтению %d · Уже прочитаны %d '
-                     '· Ждут файлы %d · !broken! %d · На перепроверку %d.',
-                     counts['planned'], counts['done'],
-                     counts['waiting'], counts['broken'], counts['recheck'])
+            log.info('Поиск файлов завершён: К чтению %s · Уже прочитаны %s '
+                     '· Ждут файлы %s · !broken! %s · На перепроверку %s.',
+                     format_count(counts['planned']), format_count(counts['done']),
+                     format_count(counts['waiting']),
+                     format_count(counts['broken']),
+                     format_count(counts['recheck']))
         self._refresh_overall(force=True)
 
     # --- Фаза 5: хэширование --------------------------------------------
@@ -2380,13 +2433,14 @@ class Hasher:
             self.state.queue_delete_torrent(h)
             self._reconcile_tags(hashes={h})
             log.debug('Раздача «%s» (%s): Полная проверка hashd пройдена · '
-                      'Кусков %d', name, h, tr.n_pieces)
+                      'Кусков %s', name, h, format_count(tr.n_pieces))
             self._piece_ok += 1
             return
 
         if self._should_recheck(h) and t is not None:
-            log.info('Раздача «%s» (%s): Битых кусков %d из %d — Перепроверка '
-                     'в qBittorrent.', name, h, tr.corrupted, tr.n_pieces)
+            log.info('Раздача «%s» (%s): Битых кусков %s из %s — Перепроверка '
+                     'в qBittorrent.', name, h, format_count(tr.corrupted),
+                     format_count(tr.n_pieces))
             self._recheck_problem(h, t, 'piece_mismatch', 'problem',
                                   corrupted=f'{tr.corrupted}/{tr.n_pieces}')
             return
@@ -2507,9 +2561,9 @@ class Hasher:
         readers_desc = ', '.join(
             f'{d} {self._disk_readers.get(d, self.config.readers_per_disk)}'
             for d in sorted(all_stats))
-        log.info('Хэширование: Файлов %d (%s) · Дисков %d, одновременно %d '
+        log.info('Хэширование: Файлов %s (%s) · Дисков %s, одновременно %d '
                  '· Потоков чтения: %s.',
-                 total_files, format_bytes(total_bytes), total_devices,
+                 format_count(total_files), format_bytes(total_bytes), format_count(total_devices),
                  concurrent, readers_desc)
 
         results_buffer = max(1000, self.config.disk_queue_buffer * 10)
@@ -2584,9 +2638,10 @@ class Hasher:
                      'следующий проход.', h)
 
         self.live.set_hash_total(0, 0)
-        log.info('Хэширование завершено: Прошли полную проверку hashd %d · '
-                 'Битых %d · Без проверки кусков %d.',
-                 self._piece_ok, self._piece_broken, self._piece_no_check)
+        log.info('Хэширование завершено: Прошли полную проверку hashd %s · '
+                 'Битых %s · Без проверки кусков %s.',
+                 format_count(self._piece_ok), format_count(self._piece_broken),
+                 format_count(self._piece_no_check))
         self._refresh_overall(force=True)
 
     # --- Фаза: перекачка ------------------------------------------------
@@ -2740,7 +2795,7 @@ class Hasher:
                                     run_hours=round(run / 3600, 1))
             if completed:
                 log.info('Докачаны перекачкой и ждут полной проверки hashd: '
-                         '%d.', completed)
+                         '%s.', format_count(completed))
             return completed
         finally:
             self._redownload_lock.release()
@@ -2776,7 +2831,7 @@ class Hasher:
             log.info('Перепроверка: «%s» (%s, %s) — 100%% (Кусков %s из %s). '
                      'Дальше полная проверка hashd.', t.name, label, h, have,
                      num)
-            self._story(h, 'recheck_ok', t, pieces=f'{have}/{num}',
+            self._story(h, 'recheck_ok', t, pieces=f'{format_count(have)}/{format_count(num)}',
                         next='hashd_check')
             return True
         self.state.mark_piece_checked(h, False, 'recheck_fail')
@@ -2795,7 +2850,7 @@ class Hasher:
                  'Запущена перекачка.' if did_redownload
                  else 'Метка !broken!.')
         self._story(h, 'recheck_fail', t, progress=round(t.progress, 4),
-                    pieces=f'{have}/{num}',
+                    pieces=f'{format_count(have)}/{format_count(num)}',
                     next='redownload' if did_redownload else 'broken_only')
         return False
 
@@ -2877,16 +2932,16 @@ class Hasher:
             try:
                 client.set_preferences(max_active_checking_torrents=need)
                 log.info('[%s] Одновременных перепроверок в qBittorrent '
-                         'теперь %d вместо %d (Столько дисков с '
+                         'теперь %s вместо %s (Столько дисков с '
                          'перепроверками в этом проходе) · Настройка '
                          'max_active_checking_torrents.',
-                         client.config.label, need, cur)
+                         client.config.label, format_count(need), format_count(cur))
                 self._recheck_prefs_value[cid] = need
             except RequestError as exc:
                 log.warning('[%s] Не удалось поднять число одновременных '
-                            'перепроверок в qBittorrent до %d '
+                            'перепроверок в qBittorrent до %s '
                             '(max_active_checking_torrents): %s',
-                            client.config.label, need, exc)
+                            client.config.label, format_count(need), exc)
                 self._recheck_prefs_failed.add(cid)
 
     def _phase_recheck(self) -> int:
@@ -2894,8 +2949,8 @@ class Hasher:
             stuck = self.state.torrents_by_status('recheck')
             if stuck:
                 log.warning('Перепроверки выключены (recheck_suspicious = '
-                            'false), а ждут перепроверки раздач: %d — Им '
-                            'ставится только !broken!.', len(stuck))
+                            'false), а ждут перепроверки раздач: %s — Им '
+                            'ставится только !broken!.', format_count(len(stuck)))
                 for h in stuck:
                     t = self._copy(h)
                     rec = self.state.record(h)
@@ -3208,9 +3263,9 @@ class Hasher:
         built = self._build_batch()
         if built is None:
             if self._c_pending > 0:
-                log.warning('Счётчик неотправленных хэшей (%d) расходится с '
+                log.warning('Счётчик неотправленных хэшей (%s) расходится с '
                             'базой: Отправлять нечего — Счётчик обнулён.',
-                            self._c_pending)
+                            format_count(self._c_pending))
                 self._c_pending = 0
             return True, 'ok'
         payload, selected, body_size = built
@@ -3241,8 +3296,8 @@ class Hasher:
                 and self._batch_files_limit <= MIN_BATCH_FILES):
             msg = (f'Keepers API отклоняет даже самую маленькую пачку хэшей '
                    f'(HTTP 413 · Раздач {self._batch_torrents_limit} · '
-                   f'Файлов {self._batch_files_limit} · '
-                   f'{body_size // 1024} КБ). Отправка хэшей остановлена до '
+                   f'Файлов {format_count(self._batch_files_limit)} · '
+                   f'{format_count(body_size // 1024)} КБ). Отправка хэшей остановлена до '
                    f'перезапуска hashd.')
             self.errors_log.error(msg)
             log.warning(msg)
@@ -3256,14 +3311,16 @@ class Hasher:
         self._batch_files_limit = max(MIN_BATCH_FILES, old_f // 2)
         self._max_payload_bytes = max(100_000, self._max_payload_bytes // 2)
         new_kb = self._max_payload_bytes // 1024
-        log.debug('Keepers API: HTTP 413 — Пачка уменьшена с %d×%d (До %d '
-                  'КБ) до %d×%d (До %d КБ), повтор.',
-                  old_t, old_f, old_kb,
-                  self._batch_torrents_limit, self._batch_files_limit, new_kb)
+        log.debug('Keepers API: HTTP 413 — Пачка уменьшена с %s×%s (До %d '
+                  'КБ) до %s×%s (До %d КБ), повтор.',
+                  format_count(old_t), format_count(old_f), old_kb,
+                  format_count(self._batch_torrents_limit),
+                  format_count(self._batch_files_limit), new_kb)
         log.warning('Keepers API: Слишком большая пачка (HTTP 413) — '
-                    'Отправляем снова пачками поменьше (Раздач до %d · '
-                    'Файлов до %d).',
-                    self._batch_torrents_limit, self._batch_files_limit)
+                    'Отправляем снова пачками поменьше (Раздач до %s · '
+                    'Файлов до %s).',
+                    format_count(self._batch_torrents_limit),
+                    format_count(self._batch_files_limit))
         return False, 'too_large'
 
     def _upload_session(self) -> None:
@@ -3329,7 +3386,8 @@ class Hasher:
         """waiting.log: проблемные раздачи (этап, причина, с какого
         времени, попытки, что дальше) и раздачи, ждущие файлов."""
         with Timed(self.live, 'Запись waiting.log') as timed:
-            timed.result = f'Раздач {format_count(self._write_report_inner())}'
+            timed.result = (
+                f'Раздач {format_count(self._write_report_inner())}')
 
     def _write_report_inner(self) -> int:
         cfg = self.config
@@ -3356,8 +3414,7 @@ class Hasher:
                 limit = (', без срока' if cfg.stall_limit_seconds is None
                          else f' из {cfg.stall_limit_text}')
                 note = (f'Перекачка: '
-                        f'{t.progress * 100:.1f}'.replace('.', ',')
-                        + f'%, стоит {self._ago(rec["stall_run"])}{limit} '
+                        f'{t.progress * 100:.1f}%, стоит {self._ago(rec["stall_run"])}{limit} '
                         f'(Пока раздача запущена)'
                         if t is not None else 'Перекачка')
             elif problem in PLACE_PROBLEMS:
@@ -3424,6 +3481,8 @@ class Hasher:
         log.info('%s %s, в %s.', title, format_span(span), at)
         self.live.set_header('Ожидание следующего прохода')
         self.live.set_wait(title, until, span, at)
+        self._counts_changed.set()        # Прерванный проход: числа — уже после него.
+        self._between_passes = True
         try:
             while time.monotonic() < until and not self.stop.is_set():
                 self.check_stop()
@@ -3432,6 +3491,7 @@ class Hasher:
                         min(1, max(0, until - time.monotonic()))):
                     break
         finally:
+            self._between_passes = False
             self.live.clear_wait()
 
     def _check_update(self, backup_thread: BackupThread) -> None:
@@ -3492,9 +3552,9 @@ class Hasher:
                             if alien_reset:
                                 log.info('Раздачи не с rutracker.org будут '
                                          'проверены снова (Прошло больше %g '
-                                         'ч): %d.',
+                                         'ч): %s.',
                                          self.config.alien_recheck_hours,
-                                         len(alien_reset))
+                                         format_count(len(alien_reset)))
                                 self._reconcile_tags(hashes=set(alien_reset))
 
                         self._follow_webtlo()
@@ -3517,8 +3577,9 @@ class Hasher:
                         rechecked_ok = self._phase_recheck()
                         if redownloaded_done or rechecked_ok:
                             log.debug('Ещё раз поиск и чтение файлов: После '
-                                      'перекачки %d · После перепроверки %d',
-                                      redownloaded_done, rechecked_ok)
+                                      'перекачки %s · После перепроверки %s',
+                                      format_count(redownloaded_done),
+                                      format_count(rechecked_ok))
                             self._plan()
                             self._phase_hash()
 
@@ -3531,12 +3592,12 @@ class Hasher:
                         self._write_report()
                         self._refresh_overall(force=True)
                         log.info('Проход завершён. За проход: Прочитано '
-                                 'раздач %d · Посчитано хэшей %d · Принято '
-                                 'Keepers API %d. Всего в базе: Хэшей %d · '
-                                 'Принято Keepers API %d · Ждут отправки %d.',
-                                 self._pass_read, self._pass_hashes,
-                                 self._pass_sent, self._c_hashed,
-                                 self._c_uploaded, self._c_pending)
+                                 'раздач %s · Посчитано хэшей %s · Принято '
+                                 'Keepers API %s. Всего в базе: Хэшей %s · '
+                                 'Принято Keepers API %s · Ждут отправки %s.',
+                                 format_count(self._pass_read), format_count(self._pass_hashes),
+                                 format_count(self._pass_sent), format_count(self._c_hashed),
+                                 format_count(self._c_uploaded), format_count(self._c_pending))
 
                         if self.config.once:
                             if self.config.dry_run:

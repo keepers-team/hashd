@@ -14,6 +14,8 @@ import unicodedata
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from display import format_count
+
 if TYPE_CHECKING:
     from state import State
 
@@ -121,7 +123,7 @@ def _resolve_file_state(
     if not stat.S_ISREG(fstat.st_mode):
         return None, (
             f'На месте файла папка или особый файл (Ожидался обычный файл '
-            f'{expected_size} байт): {open_path}'), False
+            f'{format_count(expected_size)} байт): {open_path}'), False
 
     stat_now = _stat_or_none(open_path)
     stat_now_repr = (f'osstat={stat_now.st_size}'
@@ -140,10 +142,10 @@ def _resolve_file_state(
         # решение примет qBittorrent. Не засоряем консоль на каждой
         # такой раздаче.
         log.debug(
-            '[%s] Файл больше, чем в торренте (%d байт вместо %d), '
-            'читаются первые %d байт: %s',
-            info_hash[:12], stat_now.st_size, expected_size,
-            expected_size, open_path)
+            '[%s] Файл больше, чем в торренте (%s байт вместо %s), '
+            'читаются первые %s байт: %s',
+            info_hash[:12], format_count(stat_now.st_size), format_count(expected_size),
+            format_count(expected_size), open_path)
         return stat_now, '', True
 
     # < expected: retry (файл может дописываться).
@@ -158,19 +160,19 @@ def _resolve_file_state(
             return st, '', False
         if st.st_size > expected_size:
             log.debug(
-                '[%s] Файл больше, чем в торренте (%d байт вместо %d), '
-                'читаются первые %d байт: %s',
-                info_hash[:12], st.st_size, expected_size,
-                expected_size, open_path)
+                '[%s] Файл больше, чем в торренте (%s байт вместо %s), '
+                'читаются первые %s байт: %s',
+                info_hash[:12], format_count(st.st_size), format_count(expected_size),
+                format_count(expected_size), open_path)
             return st, '', True
 
-    log.debug('[%s] Файл меньше, чем в торренте (expected=%d, fstat=%d, '
+    log.debug('[%s] Файл меньше, чем в торренте (expected=%s, fstat=%s, '
               '%s, mtime_ns=%d, ctime_ns=%d): %s',
-              info_hash[:12], expected_size, fstat.st_size, stat_now_repr,
+              info_hash[:12], format_count(expected_size), format_count(fstat.st_size), stat_now_repr,
               stat_now.st_mtime_ns, stat_now.st_ctime_ns, open_path)
     return None, (
-        f'Файл меньше, чем в торренте ({stat_now.st_size} байт вместо '
-        f'{expected_size}): {open_path}'), False
+        f'Файл меньше, чем в торренте ({format_count(stat_now.st_size)} байт '
+        f'вместо {format_count(expected_size)}): {open_path}'), False
 
 
 # --- Модели -------------------------------------------------------------
@@ -433,9 +435,9 @@ class TorrentWorker(threading.Thread):
                 n_pieces=n_pieces, error=file_fatal_err))
             return
         if retryable_err_count > 0:
-            log.debug('[%s] Ошибок чтения с повтором: %d — Итог проверки '
+            log.debug('[%s] Ошибок чтения с повтором: %s — Итог проверки '
                       'раздачи отложен до повтора.',
-                      h[:12], retryable_err_count)
+                      h[:12], format_count(retryable_err_count))
             return
         self._put_torrent(TorrentResult(
             info_hash=h, pieces_ok=pieces_ok,

@@ -15,7 +15,7 @@ import urllib.parse
 
 # Версия hashd — одна на всё: экран, hashd.log, --version и User-Agent
 # запросов в Keepers API и qB WebAPI.
-__version__ = '1.7.5'
+__version__ = '1.7.7'
 
 # Самый старый Python, на котором hashd работает (zoneinfo и
 # ThreadPoolExecutor.shutdown(cancel_futures=...) появились в 3.9).
@@ -151,7 +151,7 @@ _UPGRADEABLE: dict[str, list[tuple[str, str, list[str]]]] = {
         ('batch_torrents', '30', [
             '; Сколько раздач (batch_torrents) и файлов (batch_files) отправлять',
             '; в Keepers API одним запросом. Keepers API принимает не больше',
-            '; 100 раздач и 10 000 файлов за запрос.',
+            '; 100 раздач и 10,000 файлов за запрос.',
         ]),
         ('batch_files', '2000', []),
         ('max_payload_kb', '900', [
@@ -1405,7 +1405,7 @@ class Config:
         if self.upload_batch_torrents < 1 or self.upload_batch_torrents > 100:
             raise ValueError('[upload] batch_torrents: Нужно число от 1 до 100.')
         if self.upload_batch_files < 1 or self.upload_batch_files > 10000:
-            raise ValueError('[upload] batch_files: Нужно число от 1 до 10 000.')
+            raise ValueError('[upload] batch_files: Нужно число от 1 до 10,000.')
         if self.upload_max_payload_kb < 100:
             raise ValueError('[upload] max_payload_kb: Нужно число не меньше 100.')
         if self.upload_threshold < 1:
